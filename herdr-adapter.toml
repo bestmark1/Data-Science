@@ -1,0 +1,181 @@
+schema_version = 1
+
+[project]
+tenant = "data_science"
+title = "Data Science (dsx)"
+default_branch = "main"
+
+[gate]
+command = ["python3", "scripts/verify.py"]
+timeout_seconds = 300
+
+[[resources]]
+name = "workcopy_data_science"
+kind = "workcopy"
+exclusive = true
+
+[[invariants]]
+id = "import_boundary_core_isolation"
+title = "Граница пакета: ядро не импортирует проекты-экземпляры"
+rule = "src/dsx/ не импортирует projects/ ни напрямую, ни через скрытый динамический импорт."
+locations = [
+    "src/dsx/quality/imports.py",
+    "tests/test_import_boundary.py",
+    "pyproject.toml",
+]
+test_command = [".venv/bin/pytest", "-p", "no:cacheprovider", "-q", "tests/test_import_boundary.py"]
+
+[invariants.mutant]
+description = "Отключить обнаружение прямого импорта запрещённого пакета в find_boundary_findings."
+command = ["python3", "scripts/check_mutants.py", "--only", "import_boundary_core_isolation"]
+must_fail_test = "test_plain_import_violation_is_detected"
+
+[[invariants]]
+id = "supported_task_explicit_refusal"
+title = "Явный отказ для неподдержанных постановок задач"
+rule = "Ядро принимает только binary/delayed и competing/delayed, остальные постановки отвергает явно через UnsupportedTask."
+locations = [
+    "src/dsx/task.py",
+    "tests/test_task_and_policy.py",
+]
+test_command = [".venv/bin/pytest", "-p", "no:cacheprovider", "-q", "tests/test_task_and_policy.py"]
+
+[invariants.mutant]
+description = "Отключить проверку SUPPORTED в require_supported."
+command = ["python3", "scripts/check_mutants.py", "--only", "supported_task_explicit_refusal"]
+must_fail_test = "test_unsupported_task_is_refused_explicitly"
+
+[[invariants]]
+id = "outcome_temporal_granularity"
+title = "Запрет прямого сравнения даты с моментом времени"
+rule = "validate_outcome запрещает ComparisonMode.DIRECT при несовпадающей временной грануляции event и deadline."
+locations = [
+    "src/dsx/outcome.py",
+    "src/dsx/label.py",
+    "tests/test_outcome.py",
+]
+test_command = [".venv/bin/pytest", "-p", "no:cacheprovider", "-q", "tests/test_outcome.py"]
+
+[invariants.mutant]
+description = "Отключить проверку несовпадения временной грануляции при ComparisonMode.DIRECT."
+command = ["python3", "scripts/check_mutants.py", "--only", "outcome_temporal_granularity"]
+must_fail_test = "test_direct_comparison_of_date_and_instant_is_refused"
+
+[[invariants]]
+id = "window_provenance_no_future_labels"
+title = "Запрет обучения на будущих метках в окнах (DS-010)"
+rule = "SampleLedger.provenance_defects отвергает прогнозы окна, если метки обучения модели известны не строго до начала окна."
+locations = [
+    "src/dsx/samples.py",
+    "src/dsx/measure.py",
+    "tests/test_window_provenance.py",
+]
+test_command = [".venv/bin/pytest", "-p", "no:cacheprovider", "-q", "tests/test_window_provenance.py"]
+
+[invariants.mutant]
+description = "Отключить проверку fit.labels_known_until >= target.start_epoch в provenance_defects."
+command = ["python3", "scripts/check_mutants.py", "--only", "window_provenance_no_future_labels"]
+must_fail_test = "test_future_labels_without_shared_rows_are_refused"
+
+[[invariants]]
+id = "protocol_preflight_clean_role_guard"
+title = "Обязательная clean_role для контролей §5 до построителя"
+rule = "protocol/preflight.py отказывает до вызова построителя, если контроль с колонкой не объявляет допустимую clean_role."
+locations = [
+    "protocol/preflight.py",
+    "tests/test_case_protocol.py",
+]
+test_command = [".venv/bin/pytest", "-p", "no:cacheprovider", "-q", "tests/test_case_protocol.py"]
+
+[invariants.mutant]
+description = "Пропустить проверку наличия CLEAN_ROLE в controls_without_clean_role."
+command = ["python3", "scripts/check_mutants.py", "--only", "protocol_preflight_clean_role_guard"]
+must_fail_test = "test_a_control_without_a_clean_role_is_refused"
+
+[[invariants]]
+id = "protocol_preflight_challenger_guard"
+title = "Обязательное объявление претендента с 21-го кейса (DS-011)"
+rule = "protocol/preflight.py с 21-го кейса отказывает до вызова построителя, если в пре-регистрации отсутствует блок challenger."
+locations = [
+    "protocol/preflight.py",
+    "tests/test_case_protocol.py",
+    "templates/challenger.md",
+]
+test_command = [".venv/bin/pytest", "-p", "no:cacheprovider", "-q", "tests/test_case_protocol.py", "-k", "challenger"]
+
+[invariants.mutant]
+description = "Разрешить отсутствие блока challenger в challenger_defects."
+command = ["python3", "scripts/check_mutants.py", "--only", "protocol_preflight_challenger_guard"]
+must_fail_test = "test_the_builder_is_not_called_without_a_challenger_declaration"
+
+[[surfaces]]
+id = "dsx_core"
+title = "Ядро dsx"
+paths = ["src/dsx/**"]
+checks = [["python3", "tools/check.py"]]
+resources = ["workcopy_data_science"]
+
+[[surfaces]]
+id = "case_protocol"
+title = "Порядок кейса (protocol)"
+paths = ["protocol/**", "tests/test_case_protocol.py", "tests/test_prereg_promises.py"]
+checks = [[".venv/bin/pytest", "-p", "no:cacheprovider", "-q", "tests/test_case_protocol.py", "tests/test_prereg_promises.py"]]
+resources = ["workcopy_data_science"]
+
+[[surfaces]]
+id = "tools_and_gate"
+title = "Инструменты, адаптер и гейт"
+paths = ["tools/**", "scripts/**", "herdr-adapter.toml", "pyproject.toml", ".gitignore", "tests/test_repo_hygiene.py"]
+checks = [["python3", "tools/check.py"]]
+resources = ["workcopy_data_science"]
+
+[[surfaces]]
+id = "applied_examples_and_projects"
+title = "Прикладной пример, кейсы и шаблоны"
+paths = ["examples/**", "projects/**", "templates/**"]
+checks = [[".venv/bin/pytest", "-p", "no:cacheprovider", "-q", "tests/test_applied_example.py", "tests/test_template.py"]]
+resources = ["workcopy_data_science"]
+
+[[surfaces]]
+id = "tests_suite"
+title = "Набор автотестов"
+paths = ["tests/**"]
+checks = [["python3", "tools/check.py"]]
+resources = ["workcopy_data_science"]
+
+[[surfaces]]
+id = "docs_and_ledgers"
+title = "Документация, ведомости и журнал знаний"
+paths = [
+    "docs/**",
+    "knowledge/**",
+    "README.md",
+    "AGENTS.md",
+    "CONTEXT.md",
+    "CONCEPT_V2.md",
+    "CONCEPT_SUMMARY.md",
+    "ARCHITECTURE_REVIEW.md",
+    "CODEX_REVIEW.md",
+    "CONSOLIDATED_REVIEW.md",
+    "QWEN_REVIEW.md",
+]
+checks = [[".venv/bin/pytest", "-p", "no:cacheprovider", "-q", "tests/test_ledgers_are_current.py"]]
+resources = ["workcopy_data_science"]
+
+[[barriers]]
+id = "sealed_research_artifacts"
+barrier = "data_deletion"
+reason = "Опечатанные пре-регистрации и закрытые вердикты кейсов не переписываются задним числом без явного решения владельца."
+paths = ["docs/prereg-case-*.md", "docs/case*-verdict.md"]
+
+[[barriers]]
+id = "blind_control_external_calls"
+barrier = "paid_call"
+reason = "Слепой контроль вызывает внешнюю модель и расходует квоту владельца."
+paths = ["tools/blind_control.py"]
+
+[[barriers]]
+id = "factory_adapter_and_gate"
+barrier = "factory_rules"
+reason = "Изменение адаптера, гейта или мутантов Dark Factory в проекте требует явного разрешения владельца."
+paths = ["herdr-adapter.toml", "scripts/verify.py", "scripts/check_mutants.py"]
