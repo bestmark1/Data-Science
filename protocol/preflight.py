@@ -27,7 +27,7 @@ import re
 import unicodedata
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import (
@@ -45,6 +45,7 @@ from pydantic import (
 )
 
 from dsx.roles import Role
+from protocol.probe import probe_control_reachability, validate_project_form
 
 FROM_CASE = 21
 """Кейс, с которого действует проверка порядка.
@@ -379,31 +380,87 @@ CONTRADICTIONS = {
 """
 
 
+def _form_with_sibling_controls(
+    form: dict[str, Any],
+    controls: list[dict[str, Any]],
+    current: dict[str, Any],
+) -> dict[str, Any]:
+    """Восстановить контрольные роли остальных контролей при снятии связанных контролей."""
+    raw_columns = form.get("columns")
+    if not isinstance(raw_columns, list):
+        return form
+    valid_roles = {r.value for r in Role}
+    current_col = current.get("column")
+    sibling_roles: dict[str, str] = {}
+    for other in controls:
+        if other is current:
+            continue
+        col = other.get("column")
+        role = other.get("role")
+        if (
+            isinstance(col, str)
+            and col != current_col
+            and isinstance(role, str)
+            and role in valid_roles
+        ):
+            sibling_roles[col] = role
+    if not sibling_roles:
+        return form
+    patched_columns: list[Any] = []
+    for item in raw_columns:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            name = item["name"]
+            if name in sibling_roles:
+                updated = dict(item)
+                updated["role"] = sibling_roles[name]
+                if sibling_roles[name] != Role.FEATURE.value and "availability" not in item:
+                    updated["availability"] = "unknown"
+                patched_columns.append(updated)
+                continue
+        patched_columns.append(item)
+    patched_form = dict(form)
+    patched_form["columns"] = patched_columns
+    return patched_form
+
+
 def unreachable_controls(prereg: Path, form_path: Path) -> list[str]:
-    """Контроли, чья ожидаемая находка недостижима при их же объявлении.
+    """Контроли, чья ожидаемая находка недостижима при их же объявлении (DS-005).
 
     Двадцатый кейс: К-2 требовал `value_revised_after_decision` от колонки,
     объявленной с `value_as_of`, равным моменту решения. Роль была свободна,
     сверка §5 промолчала — она проверяет ИСПОЛНИМОСТЬ, — и контроль всё равно
     не мог сработать. Третий случай одного рода: кейсы 13, 18, 20.
+
+    Вместо копирования условий проверок проба `probe_control_reachability`
+    прогоняет настоящее ядро `run_checks(ALL_CHECKS, ...)` на синтетическом
+    мире стенда той же формы для каждого объявленного контроля.
     """
-    form = yaml.safe_load(form_path.read_text(encoding="utf-8"))
-    columns = {column["name"]: column for column in form.get("columns", [])}
-    decision = next(
-        (c["name"] for c in form.get("columns", []) if c.get("role") == "decision_time"), None
-    )
+    raw = yaml.safe_load(form_path.read_text(encoding="utf-8"))
+    form = raw if isinstance(raw, dict) else {}
+    form_error = validate_project_form(form)
+    if form_error is not None:
+        return [f"формуляр {form_path.name} невалиден — {form_error}"]
+    raw_controls = declared(prereg).get("controls", [])
+    if raw_controls is None:
+        raw_controls = []
+    if not isinstance(raw_controls, list):
+        return [
+            f"раздел `controls` должен быть списком, получено {type(raw_controls).__name__}"
+        ]
     broken: list[str] = []
-    for control in declared(prereg).get("controls", []):
-        rule = CONTRADICTIONS.get(control.get("expect"))
-        if rule is None or not control.get("column"):
-            continue
-        field, why = rule
-        column = columns.get(control["column"])
-        if column and decision and column.get(field) == decision:
+    controls: list[dict] = []
+    for idx, item in enumerate(raw_controls):
+        if not isinstance(item, dict):
             broken.append(
-                f"{control['name']}: ждёт {control['expect']!r} от {control['column']!r}, "
-                f"но {field}={decision!r} — {why}"
+                f"запись controls[{idx}] должна быть отображением, получено {item!r}"
             )
+        else:
+            controls.append(item)
+    for control in controls:
+        effective_form = _form_with_sibling_controls(form, controls, control)
+        reason = probe_control_reachability(control, effective_form)
+        if reason is not None:
+            broken.append(reason)
     return broken
 
 

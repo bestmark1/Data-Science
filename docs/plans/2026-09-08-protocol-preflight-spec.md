@@ -172,6 +172,12 @@ predictions:
 проверка объявления **не выдаётся** за доказательство срабатывания на реальных
 данных.
 
+**Дополнено 1 декабря 2026 (DS-005):** вместо одноэлементного реестра
+`unreachable_controls` вызывает `protocol.probe.probe_control_reachability` —
+прогон самого ядра `run_checks(ALL_CHECKS, ...)` на синтетическом мире стенда
+(`dsx.evals.registry.ALL`), адаптированном под форму проекта (`project.yaml`).
+Подробности — `docs/plans/2026-12-01-ds005-control-reachability-spec.md`.
+
 ---
 
 ## 5. Совместимость с историческими кейсами

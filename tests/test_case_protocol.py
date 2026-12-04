@@ -39,11 +39,51 @@ from protocol.preflight import (  # noqa: E402
     unreachable_controls,
 )
 
-FORM = """
-columns:
-  - {name: at_night, role: feature}
-  - {name: received_at, role: decision_time}
-"""
+
+def _form(*extra_columns: str) -> str:
+    cols = "\n".join(f"  - {line}" for line in extra_columns)
+    return (
+        "title: проба\n"
+        "observed_until: 2026-09-29T00:00:00\n"
+        "observed_until_source: тестовая форма протокола\n"
+        "task:\n"
+        "  target_kind: binary\n"
+        "  outcome_timing: delayed\n"
+        "  has_process: true\n"
+        "  is_stream: true\n"
+        "  object_lifetime: one_shot\n"
+        "outcome:\n"
+        "  event_column: closed_at\n"
+        "  deadline_column: due_at\n"
+        "  event_name: событие\n"
+        "  deadline_name: срок\n"
+        "  positive_class: event_after_deadline\n"
+        "  comparison: direct\n"
+        "  missing_causes:\n"
+        "    - {name: отмена, status_value: aborted, meaning: excluded}\n"
+        "split:\n"
+        "  windows:\n"
+        "    - {name: w1, start_day: 240, stop_day: 300}\n"
+        "    - {name: w2, start_day: 300, stop_day: 360}\n"
+        "    - {name: w3, start_day: 360, stop_day: 420}\n"
+        "  reserve_from_day: 440\n"
+        "assumptions:\n"
+        "  - statement: тестовый формуляр\n"
+        "    basis: document\n"
+        "    author: тест\n"
+        "    consequence: только unit-тесты протокола\n"
+        "    evidence: test_case_protocol.py\n"
+        "columns:\n"
+        "  - {name: entity_id, role: entity_id}\n"
+        "  - {name: received_at, role: decision_time, temporal: instant}\n"
+        "  - {name: due_at, role: deadline, temporal: instant}\n"
+        "  - {name: closed_at, role: outcome_component, temporal: instant}\n"
+        "  - {name: status, role: status}\n"
+        f"{cols}\n"
+    )
+
+
+FORM = _form("{name: at_night, role: feature}")
 
 CONTROLS = """
 ```yaml
@@ -306,17 +346,16 @@ controls:
 ```
 """
 
-FORM_WITH_VALUE_AS_OF = """
-columns:
-  - {name: received_at, role: decision_time}
-  - {name: pump_installed, role: feature, value_as_of: received_at}
-"""
+FORM_WITH_VALUE_AS_OF = _form(
+    "{name: pump_installed, role: feature, availability: at_decision, "
+    "source_of_claim: 'проба', value_as_of: received_at}"
+)
 
-FORM_WITH_HONEST_FIXING = """
-columns:
-  - {name: received_at, role: decision_time}
-  - {name: pump_installed, role: feature, value_as_of: pump_installed}
-"""
+FORM_WITH_HONEST_FIXING = _form(
+    "{name: fixed_at, role: measured_at, temporal: instant}",
+    "{name: pump_installed, role: feature, availability: at_decision, "
+    "source_of_claim: 'проба', value_as_of: fixed_at}",
+)
 
 
 def test_a_control_whose_finding_is_unreachable_is_refused(tmp_path) -> None:
@@ -552,8 +591,7 @@ def test_declared_controls_must_stand_before_the_first_run(tmp_path) -> None:
     """
     project = _project(tmp_path)
     (project / "project.yaml").write_text(
-        "columns:\n  - {name: at_night, role: ignored}\n"
-        "  - {name: received_at, role: decision_time}\n",
+        _form("{name: at_night, role: ignored}"),
         encoding="utf-8",
     )
     prereg = _prereg(tmp_path, _digests(project) + CONTROLS)
@@ -572,8 +610,7 @@ def test_an_empty_or_foreign_control_run_does_not_authorize_removal(tmp_path) ->
     """
     project = _project(tmp_path)
     (project / "project.yaml").write_text(
-        "columns:\n  - {name: at_night, role: ignored}\n"
-        "  - {name: received_at, role: decision_time}\n",
+        _form("{name: at_night, role: ignored}"),
         encoding="utf-8",
     )
     prereg = _prereg(tmp_path, _digests(project) + CONTROLS + _spent(True))
@@ -682,8 +719,7 @@ def test_evidence_off_schema_is_refused(tmp_path, findings) -> None:
     project = _project(tmp_path)
     prereg = _prereg(tmp_path, _digests(project) + CONTROLS + _spent(False))
     (project / "project.yaml").write_text(
-        "columns:\n  - {name: at_night, role: ignored}\n"
-        "  - {name: received_at, role: decision_time}\n",
+        _form("{name: at_night, role: ignored}"),
         encoding="utf-8",
     )
     (project / "report" / CONTROL_RUN).write_text(
@@ -711,9 +747,10 @@ def test_only_part_of_the_controls_standing_is_refused(tmp_path) -> None:
     """`any` выдавал один поставленный контроль за все объявленные."""
     project = _project(tmp_path)
     (project / "project.yaml").write_text(
-        "columns:\n  - {name: at_night, role: feature}\n"
-        "  - {name: chain, role: ignored}\n"
-        "  - {name: received_at, role: decision_time}\n",
+        _form(
+            "{name: at_night, role: feature}",
+            "{name: chain, role: ignored}",
+        ),
         encoding="utf-8",
     )
     prereg = _prereg(
@@ -722,7 +759,7 @@ def test_only_part_of_the_controls_standing_is_refused(tmp_path) -> None:
         "  - {name: К-1, column: at_night, role: feature, clean_role: ignored,\n"
         "     expect: sentinel_as_value, basis: plant}\n"
         "  - {name: К-2, column: chain, role: group_id, clean_role: ignored,\n"
-        "     expect: undeclared_group, basis: plant}\n"
+        "     expect: group_overlap_across_splits, basis: plant}\n"
         "```\n",
     )
 
@@ -742,8 +779,7 @@ def test_a_clean_run_without_declared_removal_is_refused(tmp_path) -> None:
     prereg_with = _prereg(tmp_path, _digests(project) + CONTROLS)
     save_control_run(project, prereg_with, ["sentinel_as_value"])
     (project / "project.yaml").write_text(
-        "columns:\n  - {name: at_night, role: ignored}\n"
-        "  - {name: received_at, role: decision_time}\n",
+        _form("{name: at_night, role: ignored}"),
         encoding="utf-8",
     )
 
@@ -871,14 +907,41 @@ def test_a_prereg_without_a_declared_project_is_refused(tmp_path) -> None:
 # исходное намерение сценариев сохранено, изменён только способ его проверки.
 
 RICH_FORM = """
-observed_until: 2026-01-01
+title: Проба протокола
+observed_until: 2026-01-01T00:00:00
+observed_until_source: тестовый формуляр
+task:
+  target_kind: binary
+  outcome_timing: delayed
+  has_process: true
+  is_stream: true
+  object_lifetime: one_shot
+outcome:
+  event_column: closed_at
+  deadline_column: due_on
+  comparison: by_date
+  positive_class: event_after_deadline
+  event_name: событие
+  deadline_name: срок
+  degenerate_beyond: 0.01
+  missing_causes:
+    - {name: не наступило, meaning: not_occurred, status_value: completed}
 split:
-  kind: time
-  column: received_at
+  windows:
+    - {name: w0, start_day: 296, stop_day: 339}
+    - {name: w1, start_day: 339, stop_day: 382}
+    - {name: w2, start_day: 382, stop_day: 425}
+  reserve_from_day: 474
+assumptions:
+  - {statement: тестовый мир, basis: document, author: тест, consequence: нет, evidence: тест}
 columns:
+  - {name: order_id, role: entity_id}
+  - {name: received_at, role: decision_time, temporal: instant}
+  - {name: due_on, role: deadline, temporal: date, value_as_of: received_at}
+  - {name: closed_at, role: outcome_component, temporal: instant}
+  - {name: state, role: status}
   - {name: at_night, role: feature}
-  - {name: received_at, role: decision_time}
-  - {name: outcome, role: outcome}
+  - {name: region, role: feature}
 """
 
 REMOVED = RICH_FORM.replace("{name: at_night, role: feature}", "{name: at_night, role: ignored}")
@@ -921,14 +984,14 @@ def test_a_lawful_removal_passes_the_whole_path(tmp_path) -> None:
     [
         ("добавлена колонка", REMOVED + "  - {name: extra, role: feature}\n"),
         ("изменён срок наблюдения", REMOVED.replace("2026-01-01", "2026-02-01")),
-        ("изменён сплит", REMOVED.replace("kind: time", "kind: random")),
+        ("изменён сплит", REMOVED.replace("reserve_from_day: 474", "reserve_from_day: 480")),
         (
             "изменена роль неконтрольной колонки",
-            REMOVED.replace("name: outcome, role: outcome", "name: outcome, role: ignored"),
+            REMOVED.replace("name: region, role: feature", "name: region, role: ignored"),
         ),
         (
             "удалена неконтрольная колонка",
-            REMOVED.replace("  - {name: outcome, role: outcome}\n", ""),
+            REMOVED.replace("  - {name: region, role: feature}\n", ""),
         ),
     ],
 )
@@ -1353,8 +1416,7 @@ def test_a_role_swap_is_named_even_when_the_finding_is_also_unreachable(tmp_path
     """
     project = _project(tmp_path)
     (project / "project.yaml").write_text(
-        "columns:\n  - {name: received_at, role: decision_time}\n"
-        "  - {name: pump_installed, role: outcome, value_as_of: received_at}\n",
+        _form("{name: pump_installed, role: outcome, value_as_of: received_at}"),
         encoding="utf-8",
     )
     prereg = _prereg(tmp_path, _digests(project) + CONTRADICTORY)
