@@ -65,6 +65,7 @@ DIGEST = re.compile(r"Отпечаток (бита пустоты|ответа):
 
 SEALED = "blind-control.sealed.md"
 EMPTY_BIT = "blind-control.empty.md"
+BLIND_PATCH = "blind-control.patch"
 CONTROL_RUN = "control-run.md"
 
 
@@ -499,12 +500,15 @@ def evidence_against_artifacts(project: Path, prereg: Path) -> list[str]:
             "доказательство получено на других данных — отпечаток манифеста не совпадает; "
             "контрольный прогон и чистый обязаны идти по одной выгрузке"
         )
-    if evidence.get("form") != _form_identity(project / "project.yaml", _control_roles(prereg)):
+    allowed_forms = {evidence["form"]}
+    if "form_without_blind_patch" in evidence:
+        allowed_forms.add(evidence["form_without_blind_patch"])
+    if _form_identity(project / "project.yaml", _control_roles(prereg)) not in allowed_forms:
         problems.append(
-            "форма изменилась не только снятием контролей — доказательство получено на "
-            "другой форме; отпечаток слеп лишь к роли контрольной колонки (и к полям "
-            "только для `feature` при переходе через границу `feature ↔ не-feature`), "
-            f"пока роль равна объявленной в §5 либо `{CLEAN_ROLE}`"
+            "форма изменилась не только снятием контролей (и откатом слепого патча) — "
+            "доказательство получено на другой форме; отпечаток слеп лишь к роли "
+            "контрольной колонки (и к полям только для `feature` при переходе через "
+            f"границу `feature ↔ не-feature`), пока роль равна объявленной в §5 либо `{CLEAN_ROLE}`"
         )
     return problems
 
@@ -1183,6 +1187,216 @@ def _protocol_keys(path: Path) -> tuple[str, ...]:
     return PROTOCOL_KEYS
 
 
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_GIT_OCTAL = re.compile(r"\\([0-3][0-7]{2})")
+_GIT_ESCAPES = {"\\t": "\t", "\\n": "\n", "\\r": "\r", '\\"': '"', "\\\\": "\\"}
+HEX12 = re.compile(r"^[0-9a-f]{12}$")
+
+
+def _unquote_git_path(path: str) -> str:
+    """Снять кавычки и C-экранирование пути, выдаваемое `git diff` при `core.quotePath=true`."""
+    if len(path) < 2 or path[0] != '"' or path[-1] != '"':
+        return path
+    inner = path[1:-1]
+    out = bytearray()
+    i = 0
+    while i < len(inner):
+        if inner[i] == "\\" and i + 1 < len(inner):
+            octal = _GIT_OCTAL.match(inner, i)
+            if octal:
+                out.append(int(octal.group(1), 8))
+                i += 4
+                continue
+            pair = inner[i : i + 2]
+            if pair in _GIT_ESCAPES:
+                out.extend(_GIT_ESCAPES[pair].encode("utf-8"))
+                i += 2
+                continue
+        out.extend(inner[i].encode("utf-8"))
+        i += 1
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+
+
+def _normalize_patch_path(header_path: str) -> str | None:
+    """Нормализовать путь из строк `--- ` / `+++ ` патча; `None` для `/dev/null` и мусора."""
+    cleaned = _unquote_git_path(header_path.split("\t", 1)[0].strip())
+    if not cleaned or cleaned == "/dev/null":
+        return None
+    if cleaned.startswith(("a/", "b/")):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _patch_path_matches_project_yaml(path: str, project_name: str | None) -> bool:
+    """Совпадает ли путь с формуляром `project.yaml` именно этого проекта."""
+    if project_name is None:
+        return path == "project.yaml" or path.endswith("/project.yaml")
+    return (
+        path == "project.yaml"
+        or path == f"{project_name}/project.yaml"
+        or path.endswith(f"/{project_name}/project.yaml")
+    )
+
+
+def _reverse_apply_form_patch(
+    form_text: str, patch_text: str, *, project_name: str | None = None
+) -> str | None:
+    """Откатить в памяти правку `project.yaml` из unified diff (`blind-control.patch`).
+
+    Возвращает исходный текст `project.yaml` до патча либо `None`, если патч
+    не затрагивает `project.yaml` этого проекта или не откатывается чисто и
+    однозначно. Никаких вызовов `git` и никаких записей на диск.
+    """
+    patch_lines = patch_text.replace("\r\n", "\n").splitlines()
+    hunks: list[tuple[int, int, int, list[str]]] = []
+    target_sections = 0
+    idx = 0
+    while idx < len(patch_lines):
+        line = patch_lines[idx]
+        if (
+            line.startswith("--- ")
+            and idx + 1 < len(patch_lines)
+            and patch_lines[idx + 1].startswith("+++ ")
+        ):
+            old_path = _normalize_patch_path(line[4:])
+            new_path = _normalize_patch_path(patch_lines[idx + 1][4:])
+            idx += 2
+            if (
+                old_path is not None
+                and new_path is not None
+                and _patch_path_matches_project_yaml(old_path, project_name)
+                and _patch_path_matches_project_yaml(new_path, project_name)
+            ):
+                target_sections += 1
+                if target_sections > 1:
+                    return None
+                while idx < len(patch_lines) and not patch_lines[idx].startswith("diff --git "):
+                    if (
+                        patch_lines[idx].startswith("--- ")
+                        and idx + 1 < len(patch_lines)
+                        and patch_lines[idx + 1].startswith("+++ ")
+                    ):
+                        break
+                    match = _HUNK_HEADER.match(patch_lines[idx])
+                    if not match:
+                        idx += 1
+                        continue
+                    old_count = int(match.group(2)) if match.group(2) is not None else 1
+                    new_start = int(match.group(3))
+                    new_count = int(match.group(4)) if match.group(4) is not None else 1
+                    idx += 1
+                    body: list[str] = []
+                    seen_old = 0
+                    seen_new = 0
+                    while idx < len(patch_lines):
+                        cur = patch_lines[idx]
+                        if cur.startswith("diff --git ") or _HUNK_HEADER.match(cur):
+                            break
+                        if (
+                            cur.startswith("--- ")
+                            and idx + 1 < len(patch_lines)
+                            and patch_lines[idx + 1].startswith("+++ ")
+                        ):
+                            break
+                        if cur == "" and seen_old >= old_count and seen_new >= new_count:
+                            # Разделительная пустая строка после заполненного ханка.
+                            idx += 1
+                            break
+                        body.append(cur)
+                        if cur == "" or cur[0] == " ":
+                            seen_old += 1
+                            seen_new += 1
+                        elif cur[0] == "+":
+                            seen_new += 1
+                        elif cur[0] == "-":
+                            seen_old += 1
+                        idx += 1
+                    hunks.append((old_count, new_start, new_count, body))
+            continue
+        idx += 1
+
+    if not hunks:
+        return None
+
+    parsed_hunks: list[tuple[int, int, list[str], list[str]]] = []
+    for _old_count, new_start, new_count, body in hunks:
+        after: list[str] = []
+        before: list[str] = []
+        for entry in body:
+            if entry.startswith("\\"):
+                continue
+            if entry == "":
+                after.append("")
+                before.append("")
+            elif entry[0] == " ":
+                after.append(entry[1:])
+                before.append(entry[1:])
+            elif entry[0] == "+":
+                after.append(entry[1:])
+            elif entry[0] == "-":
+                before.append(entry[1:])
+            else:
+                return None
+        parsed_hunks.append((new_start, new_count, after, before))
+
+    # Ханки обязаны идти строго по возрастанию и без перекрытия диапазонов.
+    for i in range(len(parsed_hunks) - 1):
+        cur_start, _, cur_after, _ = parsed_hunks[i]
+        next_start = parsed_hunks[i + 1][0]
+        if cur_start >= next_start or cur_start + len(cur_after) > next_start:
+            return None
+
+    lines = form_text.replace("\r\n", "\n").splitlines()
+    upper_bound = len(lines)
+    for new_start, new_count, after, before in reversed(parsed_hunks):
+        if after:
+            pos = new_start - 1
+            if pos + len(after) > upper_bound:
+                return None
+            if 0 <= pos and lines[pos : pos + len(after)] == after:
+                chosen = pos
+            else:
+                matches = [
+                    pos_i
+                    for pos_i in range(0, upper_bound - len(after) + 1)
+                    if lines[pos_i : pos_i + len(after)] == after
+                ]
+                if len(matches) != 1:
+                    return None
+                chosen = matches[0]
+            lines[chosen : chosen + len(after)] = before
+            upper_bound = chosen
+        else:
+            if new_count != 0 or not (0 <= new_start <= upper_bound):
+                return None
+            lines[new_start:new_start] = before
+            upper_bound = new_start
+
+    return "\n".join(lines) + "\n"
+
+
+def _form_identity_from_dict(form: dict, control_roles: dict[str, tuple]) -> str:
+    columns = []
+    for column in form.get("columns", []):
+        разрешённые = control_roles.get(column.get("name"))
+        снимаемая = разрешённые is not None and column.get("role") in разрешённые
+        if снимаемая:
+            crosses_feature = Role.FEATURE.value in разрешённые and any(
+                role != Role.FEATURE.value for role in разрешённые
+            )
+            drop = FEATURE_ONLY_FIELDS | {"role"} if crosses_feature else {"role"}
+            columns.append({k: v for k, v in column.items() if k not in drop})
+        else:
+            columns.append(column)
+    skeleton = {**{k: v for k, v in form.items() if k != "columns"}, "columns": columns}
+    return hashlib.sha256(
+        yaml.safe_dump(skeleton, allow_unicode=True, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:12]
+
+
 def _form_identity(form_path: Path, control_roles: dict[str, tuple]) -> str:
     """Отпечаток формы, слепой РОВНО к одному разрешённому переходу.
 
@@ -1209,22 +1423,35 @@ def _form_identity(form_path: Path, control_roles: dict[str, tuple]) -> str:
     `measured_at` отпечаток не изменит.
     """
     form = yaml.safe_load(form_path.read_text(encoding="utf-8")) or {}
-    columns = []
-    for column in form.get("columns", []):
-        разрешённые = control_roles.get(column.get("name"))
-        снимаемая = разрешённые is not None and column.get("role") in разрешённые
-        if снимаемая:
-            crosses_feature = Role.FEATURE.value in разрешённые and any(
-                role != Role.FEATURE.value for role in разрешённые
-            )
-            drop = FEATURE_ONLY_FIELDS | {"role"} if crosses_feature else {"role"}
-            columns.append({k: v for k, v in column.items() if k not in drop})
-        else:
-            columns.append(column)
-    skeleton = {**{k: v for k, v in form.items() if k != "columns"}, "columns": columns}
-    return hashlib.sha256(
-        yaml.safe_dump(skeleton, allow_unicode=True, sort_keys=True).encode("utf-8")
-    ).hexdigest()[:12]
+    return _form_identity_from_dict(form, control_roles)
+
+
+def _form_identity_without_blind_patch(
+    project: Path, control_roles: dict[str, tuple]
+) -> str | None:
+    """Отпечаток `project.yaml` после отката `blind-control.patch` в памяти (DS-012)."""
+    patch_path = project / BLIND_PATCH
+    form_path = project / "project.yaml"
+    if not patch_path.is_file() or not form_path.is_file():
+        return None
+    try:
+        form_text = form_path.read_text(encoding="utf-8")
+        patch_text = patch_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return None
+    reverted = _reverse_apply_form_patch(form_text, patch_text, project_name=project.name)
+    if reverted is None:
+        return None
+    try:
+        parsed = yaml.safe_load(reverted)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    columns = parsed.get("columns", [])
+    if not isinstance(columns, list) or not all(isinstance(col, dict) for col in columns):
+        return None
+    return _form_identity_from_dict(parsed, control_roles)
 
 
 def _control_roles(prereg: Path) -> dict[str, tuple]:
@@ -1269,18 +1496,21 @@ def save_control_run(project: Path, prereg: Path, findings: Iterable[object]) ->
     if target.is_file():
         return None  # первый контрольный прогон и есть тот, о котором говорит §5
 
+    roles = _control_roles(prereg)
+    current_form = _form_identity(project / "project.yaml", roles)
+    payload: dict[str, Any] = {
+        "case": number,
+        "form": current_form,
+        "manifest": _fingerprint(project / "manifest.yaml"),
+        "findings": sorted(str(getattr(f, "value", f)) for f in findings),
+    }
+    clean_form = _form_identity_without_blind_patch(project, roles)
+    if clean_form is not None and clean_form != current_form:
+        payload["form_without_blind_patch"] = clean_form
+
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
-        yaml.safe_dump(
-            {
-                "case": number,
-                "form": _form_identity(project / "project.yaml", _control_roles(prereg)),
-                "manifest": _fingerprint(project / "manifest.yaml"),
-                "findings": sorted(str(getattr(f, "value", f)) for f in findings),
-            },
-            allow_unicode=True,
-            sort_keys=True,
-        ),
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=True),
         encoding="utf-8",
     )
     return target
@@ -1346,6 +1576,10 @@ def _control_run(path: Path) -> tuple[dict | None, str]:
         isinstance(loaded.get(field), str) and loaded.get(field) for field in ("form", "manifest")
     ):
         return None, "в доказательстве нет непустых отпечатков `form` и `manifest`"
+    if "form_without_blind_patch" in loaded:
+        clean = loaded["form_without_blind_patch"]
+        if not isinstance(clean, str) or not HEX12.fullmatch(clean):
+            return None, "в доказательстве негодный отпечаток `form_without_blind_patch`"
     return loaded, ""
 
 

@@ -2738,3 +2738,296 @@ def test_non_feature_control_transition_does_not_drop_feature_only_fields(tmp_pa
     до = _form_identity(p, roles)
     p.write_text(form_b, encoding="utf-8")
     assert _form_identity(p, roles) != до
+
+
+# --- DS-012: стык отката `blind-control.patch` и `control-run.md` ------------
+
+
+def _blind_patch_changing_region() -> str:
+    return (
+        "diff --git a/projects/проба/project.yaml b/projects/проба/project.yaml\n"
+        "--- a/projects/проба/project.yaml\n"
+        "+++ b/projects/проба/project.yaml\n"
+        "@@ -30,3 +30,3 @@\n"
+        "   - {name: state, role: status}\n"
+        "   - {name: at_night, role: feature}\n"
+        "-  - {name: region, role: feature}\n"
+        "+  - {name: region, role: ignored}\n"
+        "diff --git a/projects/проба/blind-control.sealed.md "
+        "b/projects/проба/blind-control.sealed.md\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/projects/проба/blind-control.sealed.md\n"
+        "@@ -0,0 +1 @@\n"
+        "+ОЖИДАЕМАЯ НАХОДКА: undeclared_column\n"
+    )
+
+
+def test_reverting_blind_patch_and_removing_control_passes_preflight(tmp_path) -> None:
+    """DS-012: первый прогон идёт со слепым патчем, затем патч откатывается и контроль снимается."""
+    patched_form = RICH_FORM.replace(
+        "  - {name: region, role: feature}",
+        "  - {name: region, role: ignored}",
+    )
+    project, prereg = _with_form(tmp_path, patched_form)
+    (project / "blind-control.patch").write_text(_blind_patch_changing_region(), encoding="utf-8")
+
+    preflight(project, prereg)
+    save_control_run(project, prereg, ["sentinel_as_value"])
+    evidence = read_control_run(project)
+    assert evidence is not None
+    assert "form_without_blind_patch" in evidence
+    assert evidence["form_without_blind_patch"] != evidence["form"]
+
+    # Откатываем слепой патч (region снова feature) и снимаем авторский контроль К-1.
+    (project / "project.yaml").write_text(REMOVED, encoding="utf-8")
+    снят = _prereg(tmp_path, _digests(project) + CONTROLS + _spent(True))
+    preflight(project, снят)
+
+
+def test_reverting_blind_patch_plus_extra_edit_is_still_refused(tmp_path) -> None:
+    """Отрицательный контроль DS-012: лишняя правка рядом с откатом слепого патча ловится."""
+    patched_form = RICH_FORM.replace(
+        "  - {name: region, role: feature}",
+        "  - {name: region, role: ignored}",
+    )
+    project, prereg = _with_form(tmp_path, patched_form)
+    (project / "blind-control.patch").write_text(_blind_patch_changing_region(), encoding="utf-8")
+    save_control_run(project, prereg, ["sentinel_as_value"])
+
+    # Откатили патч и сняли контроль, но заодно подменили reserve_from_day.
+    tampered = REMOVED.replace("reserve_from_day: 474", "reserve_from_day: 480")
+    (project / "project.yaml").write_text(tampered, encoding="utf-8")
+    снят = _prereg(tmp_path, _digests(project) + CONTROLS + _spent(True))
+
+    with pytest.raises(OutOfOrder) as отказ:
+        preflight(project, снят)
+    assert "форма изменилась" in str(отказ.value)
+
+
+def test_tampering_blind_patch_after_control_run_does_not_authorize_form_change(tmp_path) -> None:
+    """Правка `blind-control.patch` ПОСЛЕ контрольного прогона не меняет принятый отпечаток."""
+    patched_form = RICH_FORM.replace(
+        "  - {name: region, role: feature}",
+        "  - {name: region, role: ignored}",
+    )
+    project, prereg = _with_form(tmp_path, patched_form)
+    (project / "blind-control.patch").write_text(_blind_patch_changing_region(), encoding="utf-8")
+    save_control_run(project, prereg, ["sentinel_as_value"])
+
+    # Подменяем патч на диске так, будто он менял observed_until, и правим observed_until.
+    (project / "blind-control.patch").write_text(
+        "diff --git a/projects/проба/project.yaml b/projects/проба/project.yaml\n"
+        "--- a/projects/проба/project.yaml\n"
+        "+++ b/projects/проба/project.yaml\n"
+        "@@ -1,3 +1,3 @@\n"
+        " title: Проба протокола\n"
+        "-observed_until: 2026-02-01T00:00:00\n"
+        "+observed_until: 2026-01-01T00:00:00\n",
+        encoding="utf-8",
+    )
+    (project / "project.yaml").write_text(
+        REMOVED.replace("2026-01-01", "2026-02-01"), encoding="utf-8"
+    )
+    снят = _prereg(tmp_path, _digests(project) + CONTROLS + _spent(True))
+
+    with pytest.raises(OutOfOrder) as отказ:
+        preflight(project, снят)
+    assert "форма изменилась" in str(отказ.value)
+
+
+def test_empty_blind_patch_does_not_record_form_without_blind_patch(tmp_path) -> None:
+    """Пустой слепой контроль (только `blind-control.sealed.md`) не пишет лишнее поле."""
+    project, prereg = _with_form(tmp_path, RICH_FORM)
+    (project / "blind-control.patch").write_text(
+        "diff --git a/projects/проба/blind-control.sealed.md "
+        "b/projects/проба/blind-control.sealed.md\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/projects/проба/blind-control.sealed.md\n"
+        "@@ -0,0 +1 @@\n"
+        "+ОЖИДАЕМАЯ НАХОДКА: нет, это пустой контроль\n",
+        encoding="utf-8",
+    )
+    save_control_run(project, prereg, ["sentinel_as_value"])
+    evidence = read_control_run(project)
+    assert evidence is not None
+    assert "form_without_blind_patch" not in evidence
+
+
+@pytest.mark.parametrize(
+    "значение",
+    [
+        "null",
+        "''",
+        "'   '",
+        "'not-a-digest!'",
+        "'ABCDEF012345'",
+        '"\\n"',
+        '"\\u0000"',
+        "123",
+        "true",
+    ],
+)
+def test_invalid_form_without_blind_patch_in_evidence_is_refused(tmp_path, значение: str) -> None:
+    """Негодное поле `form_without_blind_patch` делает доказательство негодным."""
+    project, prereg = _with_form(tmp_path, RICH_FORM)
+    save_control_run(project, prereg, ["sentinel_as_value"])
+    (project / "project.yaml").write_text(REMOVED, encoding="utf-8")
+    снят = _prereg(tmp_path, _digests(project) + CONTROLS + _spent(True))
+    (project / "report" / CONTROL_RUN).write_text(
+        f"case: 21\nfindings: [sentinel_as_value]\nform: a\nmanifest: b\n"
+        f"form_without_blind_patch: {значение}\n",
+        encoding="utf-8",
+    )
+    assert read_control_run(project) is None
+    with pytest.raises(OutOfOrder) as отказ:
+        preflight(project, снят)
+    assert "form_without_blind_patch" in str(отказ.value)
+
+
+def test_reverse_apply_works_on_real_case21_and_case20_blind_patches() -> None:
+    """Реальные патчи кейсов 20 и 21 откатываются в памяти без потерь."""
+    from protocol.preflight import _reverse_apply_form_patch
+
+    # Кейс 21: воспроизводим `project.yaml` на момент контрольного прогона (с исходным
+    # комментарием К-2 и удалённым `availability: at_decision` у `winch_fee`).
+    case21 = ROOT / "projects" / "norfolk-towing"
+    patch21 = (case21 / "blind-control.patch").read_text(encoding="utf-8")
+    before21 = (case21 / "project.yaml").read_text(encoding="utf-8").replace(
+        "  # КОНТРОЛЬ К-2 (§5): СРАБОТАЛ (`feature_after_decision`, 0.45 при типичной 0.04) "
+        "и снят в `clean_role: ignored`.",
+        "  # КОНТРОЛЬ К-2 (§5): плата за хранение (~$50/сутки) накапливается ко дню выпуска.\n"
+        "  # В контрольном прогоне стоит `role: feature`; "
+        "перед чистым снимается в `clean_role: ignored`.",
+    )
+    patched21 = before21.replace(
+        "{name: winch_fee, role: feature, availability: at_decision, ",
+        "{name: winch_fee, role: feature, ",
+    )
+    assert patched21 != before21
+    assert _reverse_apply_form_patch(patched21, patch21) == before21
+
+    # Кейс 20: реальный патч сдвигал `stop_day: 730` → `731`.
+    case20 = ROOT / "projects" / "co-well-permits"
+    patch20 = (case20 / "blind-control.patch").read_text(encoding="utf-8")
+    before20 = (case20 / "project.yaml").read_text(encoding="utf-8")
+    patched20 = before20.replace("stop_day: 730}", "stop_day: 731}")
+    assert patched20 != before20
+    assert _reverse_apply_form_patch(patched20, patch20) == before20
+
+
+def test_reverse_apply_rejects_overlapping_hunks() -> None:
+    """P1-1: перекрывающиеся ханки не перезаписывают чужие строки, возвращают None."""
+    from protocol.preflight import _reverse_apply_form_patch
+
+    text = "\n".join(["a", "b", "c", "x", "a", "b", "c", "d", "e"]) + "\n"
+    patch = (
+        "diff --git a/project.yaml b/project.yaml\n"
+        "--- a/project.yaml\n"
+        "+++ b/project.yaml\n"
+        "@@ -5,3 +5,3 @@\n"
+        " a\n"
+        "-OLD1\n"
+        "+b\n"
+        " c\n"
+        "@@ -7,3 +7,3 @@\n"
+        " c\n"
+        "-OLD2\n"
+        "+d\n"
+        " e\n"
+    )
+    assert _reverse_apply_form_patch(text, patch) is None
+
+
+def test_reverse_apply_checks_project_name_old_path_and_quoted_git_paths() -> None:
+    """P1-2: чужой проект и `/dev/null\\t<ts>` отвергаются; закавыченная кириллица работает."""
+    from protocol.preflight import _reverse_apply_form_patch
+
+    form = "title: тест\nvalue: 2\n"
+    foreign = (
+        "diff --git a/projects/other/project.yaml b/projects/other/project.yaml\n"
+        "--- a/projects/other/project.yaml\n"
+        "+++ b/projects/other/project.yaml\n"
+        "@@ -1,2 +1,2 @@\n"
+        " title: тест\n"
+        "-value: 1\n"
+        "+value: 2\n"
+    )
+    assert _reverse_apply_form_patch(form, foreign, project_name="проба") is None
+
+    created_with_ts = (
+        "--- /dev/null\t1970-01-01 00:00:00 +0000\n"
+        "+++ b/projects/проба/project.yaml\t2026-12-08 00:00:00 +0000\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+title: тест\n"
+        "+value: 2\n"
+    )
+    assert _reverse_apply_form_patch(form, created_with_ts, project_name="проба") is None
+
+    quoted_cyrillic = (
+        'diff --git "a/projects/\\320\\277\\321\\200\\320\\276\\320\\261\\320\\260/project.yaml" '
+        '"b/projects/\\320\\277\\321\\200\\320\\276\\320\\261\\320\\260/project.yaml"\n'
+        '--- "a/projects/\\320\\277\\321\\200\\320\\276\\320\\261\\320\\260/project.yaml"\n'
+        '+++ "b/projects/\\320\\277\\321\\200\\320\\276\\320\\261\\320\\260/project.yaml"\n'
+        "@@ -1,2 +1,2 @@\n"
+        " title: тест\n"
+        "-value: 1\n"
+        "+value: 2\n"
+    )
+    assert (
+        _reverse_apply_form_patch(form, quoted_cyrillic, project_name="проба")
+        == "title: тест\nvalue: 1\n"
+    )
+
+
+def test_reverse_apply_handles_deleted_triple_dash_and_separator_blank_line() -> None:
+    """P1-3 + P2-1: строка `--- ...` внутри ханка и пустой разделитель секций не ломают откат."""
+    from protocol.preflight import _reverse_apply_form_patch
+
+    patched = "title: тест\nnote: new\nend: 1\n"
+    patch = (
+        "diff --git a/projects/проба/project.yaml b/projects/проба/project.yaml\n"
+        "--- a/projects/проба/project.yaml\n"
+        "+++ b/projects/проба/project.yaml\n"
+        "@@ -1,3 +1,3 @@\n"
+        " title: тест\n"
+        "--- old dash line\n"
+        "+note: new\n"
+        " end: 1\n"
+        "\n"
+        "diff --git a/projects/проба/blind-control.sealed.md "
+        "b/projects/проба/blind-control.sealed.md\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/projects/проба/blind-control.sealed.md\n"
+        "@@ -0,0 +1 @@\n"
+        "+ОЖИДАЕМАЯ НАХОДКА: x\n"
+    )
+    assert (
+        _reverse_apply_form_patch(patched, patch, project_name="проба")
+        == "title: тест\n-- old dash line\nend: 1\n"
+    )
+
+
+def test_corrupted_columns_after_reverse_apply_does_not_crash_save_control_run(tmp_path) -> None:
+    """P2-2: валидный YAML с элементом `columns` не-dict не роняет `save_control_run`."""
+    project, prereg = _with_form(tmp_path, RICH_FORM)
+    # Патч, при откате превращающий элемент списка `columns` в строку `- not_a_dict`
+    # (валидный YAML, доходит до проверки `all(isinstance(col, dict) for col in columns)`).
+    (project / "blind-control.patch").write_text(
+        "diff --git a/projects/проба/project.yaml b/projects/проба/project.yaml\n"
+        "--- a/projects/проба/project.yaml\n"
+        "+++ b/projects/проба/project.yaml\n"
+        "@@ -31,3 +31,3 @@\n"
+        "   - {name: state, role: status}\n"
+        "   - {name: at_night, role: feature}\n"
+        "-  - not_a_dict\n"
+        "+  - {name: region, role: feature}\n",
+        encoding="utf-8",
+    )
+    saved = save_control_run(project, prereg, ["sentinel_as_value"])
+    assert saved is not None
+    evidence = read_control_run(project)
+    assert evidence is not None
+    assert "form_without_blind_patch" not in evidence
