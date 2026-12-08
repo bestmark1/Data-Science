@@ -1,6 +1,6 @@
 [project]
 name = "dsx"
-version = "0.0.1"
+version = "1.0.0"
 description = "Личный переносимый инструментарий дата-сайентиста"
 requires-python = ">=3.11"
 dependencies = [
