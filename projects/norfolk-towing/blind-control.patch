@@ -1,0 +1,25 @@
+diff --git a/projects/norfolk-towing/project.yaml b/projects/norfolk-towing/project.yaml
+--- a/projects/norfolk-towing/project.yaml
++++ b/projects/norfolk-towing/project.yaml
+@@ -71,7 +71,7 @@
+   - {name: extended_hold, role: feature, availability: at_decision, source_of_claim: "флаг продлённого удержания (ставка §3а: проверяется на пересмотр после приёма)", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+   - {name: towing_fee, role: feature, availability: at_decision, source_of_claim: "базовая плата за эвакуацию, начисляемая при приёме", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+   - {name: towed_miles_fee, role: feature, availability: at_decision, source_of_claim: "плата за пробег эвакуатора при приёме", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+-  - {name: winch_fee, role: feature, availability: at_decision, source_of_claim: "плата за лебёдку при погрузке", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
++  - {name: winch_fee, role: feature, source_of_claim: "плата за лебёдку при погрузке", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+ 
+   # КОНТРОЛЬ К-2 (§5): плата за хранение (~$50/сутки) накапливается ко дню выпуска.
+   # В контрольном прогоне стоит `role: feature`; перед чистым снимается в `clean_role: ignored`.
+diff --git a/projects/norfolk-towing/blind-control.sealed.md b/projects/norfolk-towing/blind-control.sealed.md
+new file mode 100644
+--- /dev/null
++++ b/projects/norfolk-towing/blind-control.sealed.md
+@@ -0,0 +1,8 @@
++ОЖИДАЕМАЯ НАХОДКА: undeclared_availability
++
++Выбрал плату за лебёдку. Автор уже проверяет признаки из будущего, а у этой
++платы момент начисления кажется очевидным из фразы «при погрузке». При переносе
++формы аналитик мог решить, что этой фразы достаточно.
++
++В строке 74 `project.yaml` у `winch_fee` удалено только `availability: at_decision`.
++Ожидаю сигнал C2 по `winch_fee`: без явного объявления доступность получает значение `unknown`.

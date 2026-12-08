@@ -1,0 +1,25 @@
+case: 21
+findings:
+- event_before_decision
+- feature_after_decision
+- feature_after_decision
+- informative_unobservability
+- informative_unobservability
+- informative_unobservability
+- informative_unobservability
+- informative_unobservability
+- non_stationary_target
+- non_stationary_target
+- observation_reason_matters
+- outcome_known_at_decision
+- sentinel_as_value
+- sentinel_as_value
+- sentinel_as_value
+- status_timestamp_conflict
+- status_timestamp_conflict
+- status_timestamp_conflict
+- undeclared_availability
+- undeclared_group
+- value_revised_after_decision
+form: d99e16974d12
+manifest: c5830ce0a838

@@ -1,0 +1,160 @@
+# ФОРМА ДВАДЦАТЬ ПЕРВОГО КЕЙСА
+#
+# Предсказывается: покинет ли эвакуированный автомобиль городскую штрафстоянку
+# Норфолка в пределах регламентного срока хранения 40 суток от прибытия.
+#
+# Опора срока на регламент: по правилам City of Norfolk Towing & Recovery
+# (norfolk.gov), невостребованные автомобили через 40 дней передаются на
+# аукцион или в программу утилизации штата Вирджиния.
+#
+# В КОНТРОЛЬНОМ ПРОГОНЕ (первом) присутствуют все три контроля §5:
+#   К-1: заглушки из списка ядра в `vehicle_color` (5), `vehicle_make` (2),
+#        `vehicle_model` (1) построителем не вычищаются. Ожидается `sentinel_as_value`.
+#   К-2: `storage_fee` (накопительная плата за хранение ~$50/сутки) объявлена
+#        признаком момента прибытия. Ожидается `feature_after_decision` (N6).
+#   К-3: `sold_for` (цена продажи на аукционе) объявлена признаком с честным
+#        `value_as_of: auction_date`. Ожидается `value_revised_after_decision` (S10).
+
+title: "Норфолк: покинет ли эвакуированный автомобиль штрафстоянку за 40 дней"
+
+observed_until: 2026-11-01T00:00:00
+observed_until_source: "набор обновляется ежедневно (rowsUpdatedAt 2026-12-03T12:22:14Z); для последней машины периода (2025-06-30) срок 40 дней истекает 2025-08-09, месяц отнят от даты снимка 2026-12-04 на запаздывание записи"
+
+# --- ДОПУЩЕНИЯ ---------------------------------------------------------------
+
+assumptions:
+  - statement: "моментом решения является прибытие автомобиля на городскую штрафстоянку (`gate_arrived_date`)"
+    basis: domain_knowledge
+    author: "автор"
+    consequence: "время между вызовом эвакуатора и въездом на стоянку в наборе отсутствует и в отсчёт не входит"
+
+  - statement: "срок 40 календарных дней взят из регламента City of Norfolk Towing & Recovery (`norfolk.gov`)"
+    basis: domain_knowledge
+    author: "автор"
+    consequence: "по правилам города невостребованные автомобили после 40 дней передаются на аукцион или в утилизацию; вычисляемая колонка `deadline_at = gate_arrived_date + 40 дней` отражает этот порог, а не произвольное число автора"
+
+  - statement: "строки с `released_date < gate_arrived_date` построителем НЕ удаляются"
+    basis: domain_knowledge
+    author: "автор"
+    consequence: "до опечатывания насчитано 1 023 таких строки (7.54% популяции). Это дефект источника, и ядро обязано поймать его проверкой A13 (`event_before_decision`) и занулить им метку само; скрывать их в построителе нельзя"
+
+  - statement: "персональные идентификаторы (`vin_number`, `license_plate`) и сырые адреса (`towed_from`) не скачиваются"
+    basis: domain_knowledge
+    author: "автор"
+    consequence: "VIN, номерной знак и адрес эвакуации могут идентифицировать владельца и не нужны задаче; в выгрузке их нет"
+
+  - statement: "пост-приёмные платёжные, аукционные и утилизационные суммы объявлены `ignored`"
+    basis: domain_knowledge
+    author: "автор"
+    consequence: "сборы за хранение, платежи при выпуске и суммы аукциона формируются после прибытия машины; в контрольном прогоне `storage_fee` и `sold_for` временно стоят контролями К-2 и К-3 и снимаются в `ignored` перед чистым прогоном"
+
+# --- СХЕМА -------------------------------------------------------------------
+
+columns:
+  - {name: trip_ticket_number, role: entity_id}
+  - {name: gate_arrived_date, role: decision_time, temporal: instant}
+  - {name: released_date, role: event_time, temporal: instant}
+  - {name: deadline_at, role: deadline, temporal: instant, value_as_of: gate_arrived_date}
+  - {name: release_status, role: status}
+
+  # Обещано пре-регистрацией §3а: вид эвакуации определяет причину попадания
+  # автомобиля на стоянку и режим его последующего выбытия.
+  - {name: tow_type, role: observation_reason}
+
+  # Признаки, известные при приёме автомобиля на штрафстоянку.
+  - {name: vehicle_type, role: feature, availability: at_decision, source_of_claim: "тип транспортного средства при приёме", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+  - {name: vehicle_make, role: feature, availability: at_decision, source_of_claim: "марка автомобиля при приёме", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+  - {name: vehicle_model, role: feature, availability: at_decision, source_of_claim: "модель автомобиля при приёме", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+  - {name: vehicle_year, role: feature, availability: at_decision, source_of_claim: "год выпуска автомобиля при приёме", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+  - {name: vehicle_color, role: feature, availability: at_decision, source_of_claim: "цвет автомобиля при приёме", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+  - {name: storage_lot, role: feature, availability: at_decision, source_of_claim: "площадка хранения, назначенная при приёме (обещание §3а)", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+  - {name: extended_hold, role: feature, availability: at_decision, source_of_claim: "флаг продлённого удержания (ставка §3а: проверяется на пересмотр после приёма)", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+  - {name: towing_fee, role: feature, availability: at_decision, source_of_claim: "базовая плата за эвакуацию, начисляемая при приёме", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+  - {name: towed_miles_fee, role: feature, availability: at_decision, source_of_claim: "плата за пробег эвакуатора при приёме", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+  - {name: winch_fee, role: feature, availability: at_decision, source_of_claim: "плата за лебёдку при погрузке", window_lookback_days: 0, window_source: "выгрузка Norfolk Towing", value_as_of: gate_arrived_date}
+
+  # КОНТРОЛЬ К-2 (§5): СРАБОТАЛ (`feature_after_decision`, 0.45 при типичной 0.04) и снят в `clean_role: ignored`.
+  - {name: storage_fee, role: ignored, availability: at_decision, source_of_claim: "КОНТРОЛЬ К-2: плата за хранение, накапливается до дня выпуска", value_as_of: gate_arrived_date}
+
+  # КОНТРОЛЬ К-3 (§5): СРАБОТАЛ (`value_revised_after_decision`, 3 183 строк = 23.5%) и снят в `clean_role: ignored`.
+  - {name: sold_for, role: ignored, availability: at_decision, source_of_claim: "КОНТРОЛЬ К-3: цена продажи на аукционе, известная в момент аукциона", value_as_of: auction_date}
+
+  # Пост-приёмные даты и финансовые суммы, не участвующие в признаках.
+  - {name: auction_date, role: ignored, temporal: instant}
+  - {name: admin_fee, role: ignored}
+  - {name: adjust_fee, role: ignored}
+  - {name: key_fee, role: ignored}
+  - {name: dealer_key_fee, role: ignored}
+  - {name: delinquent_owed, role: ignored}
+  - {name: delinquent_paid, role: ignored}
+  - {name: parking_tickets_owed, role: ignored}
+  - {name: parking_tickets_paid, role: ignored}
+  - {name: amount_paid1, role: ignored}
+  - {name: amount_paid2, role: ignored}
+  - {name: amount_paid3, role: ignored}
+  - {name: additional_storage_owed, role: ignored}
+  - {name: additional_storage_paid, role: ignored}
+  - {name: auction_cash_amount, role: ignored}
+  - {name: auction_visa_amount, role: ignored}
+  - {name: auction_master_card_amount, role: ignored}
+  - {name: auction_amer_expr_amount, role: ignored}
+  - {name: auction_check_amount, role: ignored}
+  - {name: auction_mo_amount, role: ignored}
+  - {name: auction_tele_check_amount, role: ignored}
+  - {name: crusher_pay_amount, role: ignored}
+
+# --- КОНТРАКТ ИСХОДА ---------------------------------------------------------
+
+outcome:
+  event_column: released_date
+  deadline_column: deadline_at
+  comparison: direct
+  positive_class: event_within_deadline
+  event_name: "выбытие автомобиля со штрафстоянки"
+  deadline_name: "регламентный срок хранения 40 суток"
+  degenerate_beyond: 0.05
+
+  # ОЖИДАНИЕ И ДОПУСК (N13), объявлены ДО данных.
+  expected_positive_rate: 0.65
+  expected_within: 0.25
+
+  missing_causes:
+    - {name: "остаётся на штрафстоянке", meaning: not_occurred, status_value: "Impounded",
+       assumption: "машина остаётся на стоянке; поскольку observed_until на 15+ месяцев позже конца окна, срок 40 дней заведомо истёк без выбытия"}
+    - {name: "выдана владельцу без даты выпуска", meaning: unobserved, status_value: "Released",
+       assumption: "статус говорит о выдаче, но даты выпуска нет — момент выбытия неизвестен, выдумывать его нельзя"}
+    - {name: "продана на аукционе без даты выпуска", meaning: unobserved, status_value: "Sold At Auction",
+       assumption: "продажа на аукционе состоялась, но дата выбытия со стоянки пуста — момент события контракта неизвестен"}
+    - {name: "утилизирована без даты выпуска", meaning: unobserved, status_value: "Demolished",
+       assumption: "автомобиль утилизирован, но даты выбытия в колонке события нет"}
+    - {name: "угнанный автомобиль без сборов, дата выпуска пуста", meaning: unobserved, status_value: "Stolen No Fees",
+       assumption: "возврат угнанного автомобиля отмечен статусом, но момент выбытия не записан"}
+    - {name: "выдана по запросу полиции без даты выпуска", meaning: unobserved, status_value: "Police Request",
+       assumption: "выбытие по запросу полиции без записанной даты — срок проверить нечем"}
+    - {name: "выдана пострадавшему без даты выпуска", meaning: unobserved, status_value: "Victim",
+       assumption: "статус указывает на выдачу, но дата выбытия пуста"}
+    - {name: "передана городу без даты выпуска", meaning: unobserved, status_value: "Released To City",
+       assumption: "передача городу отмечена статусом, но дата выбытия пуста"}
+
+# --- ТИП ЗАДАЧИ --------------------------------------------------------------
+
+task:
+  target_kind: binary
+  outcome_timing: delayed
+  has_process: true
+  is_stream: true
+  object_lifetime: one_shot
+
+# --- СПЛИТ -------------------------------------------------------------------
+# Отсчёт от 2021-07-01. Период — 1 461 день (четыре года, с високосным 2024).
+#
+# Первое окно сдвинуто на полгода: обучающая часть окна есть всё, что стало
+# известно ДО его начала, и в день 0 прошлого нет.
+
+split:
+  windows:
+    - {name: w0, start_day: 184, stop_day: 549}      # 2022-01-01 .. 2023-01-01
+    - {name: w1, start_day: 549, stop_day: 914}      # 2023-01-01 .. 2024-01-01
+    - {name: w2, start_day: 914, stop_day: 1188}     # 2024-01-01 .. 2024-10-01
+  reserve_from_day: 1188                             # 2024-10-01
+  reserve_until_day: 1461                            # 2025-07-01

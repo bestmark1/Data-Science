@@ -1,0 +1,9 @@
+source: 'Норфолк (Вирджиния): эвакуация и штрафстоянки (Office of Towing & Recovery)'
+license: открытые данные города Норфолк, Вирджиния (объявлено источником)
+url: https://data.norfolk.gov/d/4dwc-v3t8
+retrieved_at: '2026-12-04'
+files:
+- name: norfolk_towing_2021_2025.csv
+  sha256: 865574f2b37f7c0fee87d35bce69f7050b605704a195a32a07e05fbdcebd6a33
+  bytes: 4352382
+derived: []
