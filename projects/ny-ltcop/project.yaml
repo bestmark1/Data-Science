@@ -1,0 +1,127 @@
+# ФОРМА ДВАДЦАТЬ ВТОРОГО КЕЙСА
+#
+# Предсказывается: будет ли жалоба в программу омбудсмена по долговременному
+# уходу штата Нью-Йорк (NY LTCOP) закрыта в пределах 30 календарных дней
+# от даты поступления (`complaint_date`).
+#
+# Опора срока: регламент NY LTCOP (9 NYCRR § 6660.12, NY Elder Law § 218)
+# ориентирован на защиту прав жильца с его информированным согласием и не
+# устанавливает жёсткого законодательного потолка дней закрытия дела. Порог
+# 30 календарных дней выбран до данных как операционный ориентир (совпадает
+# со стандартным 30-дневным сроком уведомления о принудительной выписке
+# в NY long-term care — 10 NYCRR § 415.3 / 18 NYCRR § 487.5 — и месячной
+# отчётностью NORS; между 21-дневным сроком внутренних жалоб NYSDOH и
+# 60-дневным окном апелляции).
+#
+# В КОНТРОЛЬНОМ ПРОГОНЕ (первом) присутствуют оба контроля §5:
+#   К-1: `facility_id` (959 учреждений на 21 732 строки = 4.4%) временно
+#        объявлена `ignored` вместо `group_id`. Ожидается `undeclared_group`
+#        (N14 — первая живая проверка порога `min_groups = 50` после кейса 19).
+#   К-2: `is_verified` (итог проверки омбудсменом, 2 значения) временно
+#        объявлена признаком с честным `value_as_of: date_closed`. Ожидается
+#        `value_revised_after_decision` (S10).
+
+title: "Нью-Йорк (NY LTCOP): будет ли жалоба омбудсмену закрыта за 30 дней"
+
+observed_until: 2025-09-01T00:00:00
+observed_until_source: "набор охватывает данные до 2025-09-30 (FFY 2024-25, rowsUpdatedAt 2026-03-04T20:04:42Z); для последней жалобы окна (2023-12-31) срок 30 дней истекает 2024-01-30, от даты конца данных 2025-09-30 отнят месяц на запаздывание записи"
+
+# --- ДОПУЩЕНИЯ ---------------------------------------------------------------
+
+assumptions:
+  - statement: "моментом решения является дата получения жалобы программой омбудсмена (`complaint_date`)"
+    basis: domain_knowledge
+    author: "автор"
+    consequence: "время между возникновением проблемы в учреждении и регистрацией жалобы в LTCOP в данных отсутствует и в отсчёт не входит"
+
+  - statement: "идентификатор строки `row_id` строится построителем детерминированно по порядку `:id` выгрузки Socrata"
+    basis: domain_knowledge
+    author: "автор"
+    consequence: "в 13 колонках источника нет собственного первичного ключа жалобы; ядро построения `row_id` не видит (класс 13 журнала повторов), поэтому правило его сборки зафиксировано явно"
+
+  - statement: "срок 30 календарных дней выбран до данных как операционный ориентир, а не жёсткий законодательный предел LTCOP"
+    basis: domain_knowledge
+    author: "автор"
+    consequence: "9 NYCRR § 6660.12 не задаёт фиксированного срока закрытия адвокационного дела; порог 30 дней опирается на 30-дневный срок уведомления о выписке в NY long-term care и месячный цикл отчётности NORS (`deadline_at = complaint_date + 30 дней`)"
+
+  - statement: "колонки исхода расследования и состояния снимка (`is_verified`, `disposition_type`, `facility_status`, `ffy`, `facility_name`) в чистой форме объявлены `ignored`"
+    basis: domain_knowledge
+    author: "автор"
+    consequence: "`is_verified` и `disposition_type` заполняются по итогам проверки/закрытия, `facility_status` отражает статус на дату снимка, `ffy` производна от даты, `facility_name` дублирует `facility_id` с вариантами написания (1 002 против 959). В контрольном прогоне `is_verified` временно стоит контролем К-2 и снимается в `ignored` перед чистым прогоном"
+
+  - statement: "наблюдаемость закрытия 99.995% (21 731 из 21 732) обеспечена вызреванием выборки на 21 месяц, а не скрытой фильтрацией"
+    basis: domain_knowledge
+    author: "автор"
+    consequence: "окно жалоб заканчивается 2024-01-01, а выгрузка охватывает закрытия до 2025-09-30; единственная строка без `date_closed` трактуется как `unobserved` (по метаданным NYSOFA — не закрыта в отчётном FFY), отдельной колонки статуса процесса в данных нет (`has_process: false`)"
+
+# --- СХЕМА -------------------------------------------------------------------
+
+columns:
+  - {name: row_id, role: entity_id}
+  - {name: complaint_date, role: decision_time, temporal: instant}
+  - {name: date_closed, role: event_time, temporal: instant}
+  - {name: deadline_at, role: deadline, temporal: instant, value_as_of: complaint_date}
+
+  # КОНТРОЛЬ К-1 (§5): СРАБОТАЛ (`undeclared_group`, 841 группа, 99% строк) и снят в `clean_role: group_id`.
+  - {name: facility_id, role: group_id}
+
+  # Обещано пре-регистрацией §3а: верхняя категория жалобы NORS задаёт
+  # предмет и режим рассмотрения обращения омбудсменом.
+  - {name: major_code, role: observation_reason}
+
+  # Признаки, известные при регистрации жалобы (`complaint_date`).
+  - {name: program, role: feature, availability: at_decision, source_of_claim: "региональная программа NY LTCOP, принявшая жалобу (обещание §3а)", window_lookback_days: 0, window_source: "выгрузка NY LTCOP", value_as_of: complaint_date}
+  - {name: facility_type, role: feature, availability: at_decision, source_of_claim: "тип учреждения (Board and Care / Family Type Home / Nursing Facility) на момент жалобы", window_lookback_days: 0, window_source: "выгрузка NY LTCOP", value_as_of: complaint_date}
+  - {name: county, role: feature, availability: at_decision, source_of_claim: "округ штата Нью-Йорк, в котором расположено учреждение", window_lookback_days: 0, window_source: "выгрузка NY LTCOP", value_as_of: complaint_date}
+  - {name: minor_code, role: feature, availability: at_decision, source_of_claim: "детальный подкод жалобы внутри категории NORS при регистрации (ставка §3а)", window_lookback_days: 0, window_source: "выгрузка NY LTCOP", value_as_of: complaint_date}
+
+  # КОНТРОЛЬ К-2 (§5): СРАБОТАЛ (`value_revised_after_decision`, 17 914 строк = 82.4%) и снят в `clean_role: ignored`.
+  - {name: is_verified, role: ignored, availability: at_decision, source_of_claim: "КОНТРОЛЬ К-2: подтверждена ли жалоба по итогам расследования", value_as_of: date_closed}
+
+  # Пост-приёмные, снимочные и дублирующие колонки, не участвующие в признаках.
+  - {name: disposition_type, role: ignored}
+  - {name: facility_name, role: ignored}
+  - {name: facility_status, role: ignored}
+  - {name: ffy, role: ignored}
+
+# --- КОНТРАКТ ИСХОДА ---------------------------------------------------------
+
+outcome:
+  event_column: date_closed
+  deadline_column: deadline_at
+  comparison: direct
+  positive_class: event_within_deadline
+  event_name: "закрытие жалобы программой омбудсмена NY LTCOP"
+  deadline_name: "операционный срок 30 календарных дней от поступления жалобы"
+  degenerate_beyond: 0.05
+
+  # ОЖИДАНИЕ И ДОПУСК (N13), объявлены ДО данных.
+  expected_positive_rate: 0.55
+  expected_within: 0.30
+
+  missing_causes:
+    - {name: "жалоба не закрыта в отчётном федеральном финансовом году", meaning: unobserved,
+       assumption: "по описанию метаданных NYSOFA пустое поле `date_closed` означает, что жалоба не была закрыта в рассматриваемом FFY (в окне 2022–2023 ровно 1 строка из 21 732); колонки статуса процесса в наборе нет, поэтому момент закрытия неизвестен"}
+
+# --- ТИП ЗАДАЧИ --------------------------------------------------------------
+
+task:
+  target_kind: binary
+  outcome_timing: delayed
+  has_process: false
+  is_stream: true
+  object_lifetime: one_shot
+
+# --- СПЛИТ -------------------------------------------------------------------
+# Отсчёт от 2022-01-01. Период — 730 дней (два невисокосных года: 2022–2023).
+#
+# Первое окно сдвинуто на полгода (181 день -> 2022-07-01): обучающая часть
+# окна строится по жалобам 2022-01-01..2022-07-01 (~3.8k строк).
+
+split:
+  windows:
+    - {name: w0, start_day: 181, stop_day: 365}      # 2022-07-01 .. 2023-01-01
+    - {name: w1, start_day: 365, stop_day: 516}      # 2023-01-01 .. 2023-06-01
+    - {name: w2, start_day: 516, stop_day: 608}      # 2023-06-01 .. 2023-09-01
+  reserve_from_day: 608                              # 2023-09-01
+  reserve_until_day: 730                             # 2024-01-01

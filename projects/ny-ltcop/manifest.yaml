@@ -1,0 +1,9 @@
+source: 'Нью-Йорк (NYSOFA): Long Term Care Ombudsman Program Complaint Detail Report'
+license: открытые данные штата Нью-Йорк / NYSOFA (data.ny.gov, публичный набор)
+url: https://data.ny.gov/d/fxkb-sqzm
+retrieved_at: '2026-12-08'
+files:
+- name: ny_ltcop_2022_2023.csv
+  sha256: 23ca6cab6f449774f77813cc6703974c6737870991cc55d3e03eb2f710ec94bb
+  bytes: 5960158
+derived: []
