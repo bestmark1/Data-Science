@@ -70,6 +70,15 @@ class OutcomeReason(StrEnum):
     """
 
 
+def in_time_expr(definition: OutcomeDefinition) -> pl.Expr:
+    """Единый предикат «событие наступило не позже срока» с учётом грануляции."""
+    event = pl.col(definition.event_column)
+    deadline = pl.col(definition.deadline_column)
+    if definition.comparison is ComparisonMode.BY_DATE:
+        return event.dt.date() <= deadline.dt.date()
+    return event <= deadline
+
+
 def compute(
     world: World, definition: OutcomeDefinition, snapshot: dt.datetime | None = None
 ) -> pl.DataFrame:
@@ -91,11 +100,20 @@ def compute(
     if definition.comparison is ComparisonMode.BY_DATE:
         event, deadline = event.dt.date(), deadline.dt.date()
 
+    event_dtype = frame[definition.event_column].dtype
     if snapshot is None:
         observed = frame[definition.event_column].max()
         fallback = frame[world.schema.decision_time.name].max()
         snapshot = observed if observed is not None else fallback
-    horizon = pl.lit(snapshot).cast(pl.Datetime)
+    if snapshot is not None and isinstance(event_dtype, pl.Datetime):
+        event_tz = event_dtype.time_zone
+        if event_tz is None and snapshot.tzinfo is not None:
+            snapshot = snapshot.astimezone(dt.UTC).replace(tzinfo=None)
+        elif event_tz is not None and snapshot.tzinfo is None:
+            snapshot = snapshot.replace(tzinfo=dt.UTC)
+        horizon = pl.lit(snapshot).cast(event_dtype)
+    else:
+        horizon = pl.lit(snapshot).cast(pl.Datetime)
     if definition.comparison is ComparisonMode.BY_DATE:
         horizon = horizon.dt.date()
 
@@ -165,11 +183,25 @@ def compute(
     premature = pl.col(definition.event_column).is_not_null() & (
         pl.col(definition.event_column) < decided
     )
+    # Верхняя граница снимка: событие, наступившее ПОСЛЕ объявленного конца
+    # наблюдения, на момент снимка ещё не случилось. Если к снимку срок уже
+    # истёк, известен факт непопадания в срок; иначе исход ещё не созрел.
+    after_snapshot = pl.col(definition.event_column).is_not_null() & (event > horizon)
+    after_snapshot_label = (
+        pl.when(deadline < horizon).then(1 if after else 0).otherwise(None)
+    )
+    after_snapshot_reason = (
+        pl.when(deadline < horizon)
+        .then(pl.lit(OutcomeReason.OBSERVED.value))
+        .otherwise(pl.lit(OutcomeReason.IMMATURE.value))
+    )
 
     absent = pl.col(definition.event_column).is_null()
     labelled = frame.with_columns(
         pl.when(premature)
         .then(None)
+        .when(after_snapshot)
+        .then(after_snapshot_label)
         .when(absent)
         .then(missing_label)
         .otherwise(observed.cast(pl.Int8))
@@ -177,6 +209,8 @@ def compute(
         .alias(LABEL),
         pl.when(premature)
         .then(pl.lit(OutcomeReason.BEFORE_DECISION.value))
+        .when(after_snapshot)
+        .then(after_snapshot_reason)
         .when(absent)
         .then(missing_reason)
         .otherwise(pl.lit(OutcomeReason.OBSERVED.value))
@@ -197,7 +231,8 @@ def censor_competing_kinds(
     строку нулём значит объявить наблюдением то, чего не наблюдали.
 
     Конкурент ПОСЛЕ срока наблюдению не мешает: к концу срока уже видно, что
-    целевого события не было.
+    целевого события не было. Событие неизвестного вида (NULL) в пределах срока
+    также цензурируется: приписывать его целевому виду нельзя.
     """
     columns = world.schema.by_role(Role.EVENT_KIND)
     if not columns:
@@ -211,10 +246,12 @@ def censor_competing_kinds(
         raise LabelError(
             f"предсказываемый вид {kind!r} в данных не встречается; есть {sorted(present)!r}"
         )
+    not_target = pl.col(kind_column).is_null() | (pl.col(kind_column) != kind)
     censored = (
-        pl.col(kind_column).is_not_null()
-        & (pl.col(kind_column) != kind)
-        & (pl.col(definition.event_column) <= pl.col(definition.deadline_column))
+        (pl.col(REASON) == OutcomeReason.OBSERVED.value)
+        & pl.col(definition.event_column).is_not_null()
+        & not_target
+        & in_time_expr(definition)
     )
     return frame.with_columns(
         pl.when(censored).then(None).otherwise(pl.col(LABEL)).alias(LABEL),

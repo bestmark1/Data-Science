@@ -227,6 +227,7 @@ class SampleLedger:
         self._extents: dict[str, Extent] = {}
         self._frames: dict[str, object] = {}
         self._features: tuple[str, ...] | None = None
+        self._allowed_features: frozenset[str] | None = None
         self._windows: dict[str, _Window] = {}
         self._issued: set[str] = set()
         self._overrides = ledger or OverrideLedger()
@@ -244,6 +245,11 @@ class SampleLedger:
         через журнал. Тогда чтение и запись расхода становятся одной операцией,
         и обойти учёт нельзя не по невнимательности, а вовсе.
         """
+        if name in self._known:
+            raise ValueError(
+                f"выборка {name!r} уже зарегистрирована: повторная регистрация "
+                "перезаписала бы её состав и данные"
+            )
         self._known.add(name)
         if extent is not None:
             self._extents[name] = extent
@@ -384,6 +390,15 @@ class SampleLedger:
         """
         self._features = tuple(names)
 
+    def set_allowed_features(self, names: Sequence[str]) -> None:
+        """Зафиксировать допустимые `at_decision` признаки схемы (для правил и проверок)."""
+        self._allowed_features = frozenset(names)
+
+    @property
+    def allowed_features(self) -> frozenset[str] | None:
+        """Допустимые признаки момента решения из схемы, если переданы прогоном."""
+        return self._allowed_features
+
     @property
     def features(self) -> tuple[str, ...] | None:
         """Объявленные входы модели. None — объявления не было."""
@@ -448,6 +463,17 @@ class SampleLedger:
         """Владеет ли журнал данными выборки."""
         return sample in self._frames
 
+    def _owned_frame(self, sample: str) -> object:
+        """Получить хранимый кадр для предпроверки входов до списания выборки."""
+        self._require_known(sample)
+        if sample not in self._frames:
+            raise Blocked(
+                "P2",
+                f"журнал не владеет данными выборки {sample!r}: выдать нечего. "
+                "Либо выборка зарегистрирована без данных, либо имя ошибочно",
+            )
+        return self._frames[sample]
+
     def fit(self, sample: str, decision: str) -> None:
         self._require_known(sample)
         self._accesses.append(Access(sample=sample, purpose=Purpose.FITTING, decision=decision))
@@ -477,16 +503,22 @@ class SampleLedger:
                 "решение, принятое после просмотра метрик, требует свежей выборки",
             )
 
-    def measure(self, sample: str, decision: str = "итоговая оценка") -> None:
-        """Зафиксировать итоговое измерение.
-
-        Блокируется, если выборка уже расходовалась на выбор решений (P1) либо
-        измерялась ранее.
-        """
+    def require_measurable(self, sample: str) -> None:
+        """Отказать, если итоговое измерение на выборке запрещено, — ничего не записывая."""
         self._require_known(sample)
 
         self._require_independent(sample)
 
+        fitted = tuple(
+            a for a in self._accesses if a.sample == sample and a.purpose is Purpose.FITTING
+        )
+        if fitted:
+            self._overrides.enforce(
+                "P1",
+                f"выборка {sample!r} уже использовалась для обучения "
+                f"({len(fitted)}): {'; '.join(a.decision for a in fitted)}. "
+                "Измерение на тех же строках, на которых модель училась, недействительно",
+            )
         spent = self.selections(sample)
         if spent:
             self._overrides.enforce(
@@ -500,6 +532,13 @@ class SampleLedger:
                 "P1", f"на выборке {sample!r} итоговое измерение уже проводилось"
             )
 
+    def measure(self, sample: str, decision: str = "итоговая оценка") -> None:
+        """Зафиксировать итоговое измерение.
+
+        Блокируется, если выборка уже расходовалась на выбор решений (P1) либо
+        измерялась ранее.
+        """
+        self.require_measurable(sample)
         self._accesses.append(Access(sample=sample, purpose=Purpose.MEASUREMENT, decision=decision))
 
     def _require_independent(self, sample: str) -> None:

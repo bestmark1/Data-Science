@@ -143,7 +143,7 @@ def test_assumptions_and_questions_reach_the_report() -> None:
 
 
 def test_sample_spending_reaches_the_report() -> None:
-    subject = study()
+    subject = Study(title="Проверочное исследование")
     for name in ("train", "test"):
         subject.samples.register(
             name,

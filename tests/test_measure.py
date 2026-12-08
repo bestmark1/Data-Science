@@ -1410,8 +1410,11 @@ def test_a_frame_subclass_is_refused_right_after_checkout(where) -> None:
     plain = _frame_with(pl.Series([0, 1] * 40), pl.Series("risk", [0.8, 0.2] * 40))
     scores = pl.Series("risk", [0.8, 0.2] * 40)
     name = "w0" if where == "stability" else "резерв"
-    ledger = _windows({name: plain}) if where == "stability" else ledger_with(plain)
-    ledger.register(name, frame=_SpyFrame(plain))
+    ledger = (
+        _windows({name: _SpyFrame(plain)})
+        if where == "stability"
+        else ledger_with(_SpyFrame(plain))
+    )
     _TOUCHED.clear()
 
     with pytest.raises(ValueError, match="pl.DataFrame"):

@@ -1099,8 +1099,10 @@ class ObservabilityHoldsOverTime:
 
 def _value_counts_map(series: pl.Series) -> dict[object, int]:
     """Словарь частот непустых значений без соединений."""
-    counts = series.value_counts()
-    return dict(zip(counts[series.name].to_list(), counts["count"].to_list(), strict=True))
+    counts = series.rename("__dsx_value").value_counts(name="__dsx_count")
+    return dict(
+        zip(counts["__dsx_value"].to_list(), counts["__dsx_count"].to_list(), strict=True)
+    )
 
 
 @dataclass(frozen=True)
@@ -1181,17 +1183,41 @@ class FeatureShiftInReserve:
                 continue
             if name not in reference.columns or name not in split.reserved.columns:
                 continue
+            # Даты и отметки времени во временном сплите по определению сдвинуты
+            # в будущее относительно обучения — не трактуем их как категории.
+            if reference[name].dtype.is_temporal():
+                continue
             ref_s = reference[name].drop_nulls()
             res_s = split.reserved[name].drop_nulls()
             if ref_s.dtype.is_float():
                 ref_s = ref_s.drop_nans()
             if res_s.dtype.is_float():
                 res_s = res_s.drop_nans()
-            if ref_s.len() < MIN_ROWS or res_s.len() < MIN_ROWS:
+
+            # 0. Обвал или скачок заполненности на границе резерва (включая 100% -> 0%).
+            fill_ref = ref_s.len() / reference.height
+            fill_res = res_s.len() / split.reserved.height
+            fill_shift = abs(fill_ref - fill_res)
+            fill_spread = math.sqrt(
+                _rate_error(fill_ref, reference.height) ** 2
+                + _rate_error(fill_res, split.reserved.height) ** 2
+            )
+            if fill_shift >= max(self.share, SIGMA * fill_spread):
+                direction = "упала" if fill_res < fill_ref else "выросла"
+                signals.append(
+                    Signal(
+                        Finding.FEATURE_SHIFT_IN_RESERVE,
+                        f"признак {name!r} изменил заполненность на границе РЕЗЕРВА: "
+                        f"доля непустых {direction} с {fill_ref:.1%} ({ref_s.len():,} из "
+                        f"{reference.height:,}) до {fill_res:.1%} ({res_s.len():,} из "
+                        f"{split.reserved.height:,}). Модель оценивается на другой "
+                        "доступности признака",
+                        blocking=True,
+                    )
+                )
                 continue
-            # Даты и отметки времени во временном сплите по определению сдвинуты
-            # в будущее относительно обучения — не трактуем их как категории.
-            if ref_s.dtype.is_temporal():
+
+            if ref_s.len() < MIN_ROWS or res_s.len() < MIN_ROWS:
                 continue
 
             n_ref = ref_s.len()
@@ -1269,6 +1295,23 @@ class FeatureShiftInReserve:
                             f"признак {name!r} в РЕЗЕРВЕ ушёл с числового диапазона обучения "
                             f"(пересечение 5–95% диапазонов покрывает {overlap:.0%}). Модель "
                             "экстраполирует за пределы изученной шкалы",
+                            blocking=True,
+                        )
+                    )
+                    continue
+                ref_min = float(ref_s.min())
+                ref_max = float(ref_s.max())
+                outside_rows = int(((res_s < ref_min) | (res_s > ref_max)).sum())
+                outside_share = outside_rows / n_res
+                outside_noise = SIGMA * _rate_error(outside_share, n_res)
+                if outside_share >= max(self.share, outside_noise):
+                    signals.append(
+                        Signal(
+                            Finding.FEATURE_SHIFT_IN_RESERVE,
+                            f"признак {name!r} в РЕЗЕРВЕ выходит за пределы диапазона обучения "
+                            f"[{ref_min:g}, {ref_max:g}] у {outside_share:.1%} строк "
+                            f"({outside_rows:,} из {n_res:,}). Модель экстраполирует за пределы "
+                            "изученной шкалы",
                             blocking=True,
                         )
                     )

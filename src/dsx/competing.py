@@ -21,7 +21,7 @@ from dataclasses import dataclass
 import polars as pl
 
 from dsx.evals.world import World
-from dsx.label import LABEL, compute
+from dsx.label import LABEL, REASON, OutcomeReason, censor_competing_kinds, compute
 from dsx.outcome import OutcomeDefinition
 from dsx.roles import Role
 
@@ -80,7 +80,12 @@ def compute_by_kind(
             "конкуренции нет, и задача бинарная"
         )
 
-    base = compute(world, definition)
+    base_definition = (
+        definition.model_copy(update={"primary_kind": None})
+        if definition.primary_kind is not None
+        else definition
+    )
+    base = compute(world, base_definition)
     if exclude_kind is not None:
         # Одновременный случай объявлен выводимым из популяции: строки уходят
         # целиком, а не размечаются произвольным видом.
@@ -89,22 +94,14 @@ def compute_by_kind(
 
     results = []
     for kind in kinds:
-        # Событие другого вида обрывает наблюдение, только если случилось ДО
-        # конца срока. Конкурирующий отказ после горизонта наблюдению не мешает:
-        # к концу срока уже видно, что целевого отказа не было.
-        censored = (
-            pl.col(kind_column).is_not_null()
-            & (pl.col(kind_column) != kind)
-            & (pl.col(definition.event_column) <= pl.col(definition.deadline_column))
-        )
-        marked = base.with_columns(
-            pl.when(censored).then(None).otherwise(pl.col(LABEL)).alias(LABEL)
-        )
+        marked = censor_competing_kinds(base, base_definition, world, kind)
+        was_observed = base[REASON] == OutcomeReason.OBSERVED.value
+        now_censored = marked[REASON] == OutcomeReason.CENSORED.value
         results.append(
             KindOutcome(
                 kind=kind,
                 frame=marked,
-                censored_by_others=int(base.select(censored.sum()).item()),
+                censored_by_others=int((was_observed & now_censored).sum()),
             )
         )
     return results

@@ -11,7 +11,7 @@ from dsx.evals import injectors as inj
 from dsx.evals.case import Finding
 from dsx.evals.registry import BY_ID
 from dsx.evals.world import build_world
-from dsx.label import LABEL
+from dsx.label import LABEL, in_time_expr
 from dsx.task import Simultaneity, TargetKind
 
 BUNDLE = BY_ID["competing-kinds-collapsed"]
@@ -52,7 +52,7 @@ def test_competing_event_inside_the_deadline_censors() -> None:
     inside = first.frame.filter(
         pl.col("event_kind").is_not_null()
         & (pl.col("event_kind") != first.kind)
-        & (pl.col("event_at") <= pl.col("deadline_on"))
+        & in_time_expr(BUNDLE.outcome)
     )
 
     assert inside.height
@@ -67,7 +67,7 @@ def test_competing_event_after_the_deadline_does_not_censor() -> None:
     outside = first.frame.filter(
         pl.col("event_kind").is_not_null()
         & (pl.col("event_kind") != first.kind)
-        & (pl.col("event_at") > pl.col("deadline_on"))
+        & ~in_time_expr(BUNDLE.outcome)
     )
 
     assert outside.height, "кейс обязан содержать конкурентов за горизонтом"

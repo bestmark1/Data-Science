@@ -204,6 +204,7 @@ def run(
     )
 
     samples = SampleLedger(overrides)
+    samples.set_allowed_features([c.name for c in world.schema.usable_features()])
     split.shared_objects = entity_overlap(split.parts, world)
     for part in split.parts:
         # Оценочная часть окна отдаётся журналу: смотреть пооконные метрики и

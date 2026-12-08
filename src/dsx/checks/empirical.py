@@ -167,7 +167,7 @@ class ImplausibleSeparation:
             return []
 
         try:
-            frame = compute(context.world, context.outcome)
+            frame = compute(context.world, context.outcome, context.observed_until)
         except (LabelError, OutcomeContractError) as exc:
             # Контракт исхода нарушен — это уже отдельная находка, и метку
             # вычислить нечем. Молчать нельзя: пропуск попадает в отчёт.

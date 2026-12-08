@@ -205,7 +205,11 @@ def split_by_windows(
         labelled = labelled.filter(pl.col(decision) < reserve_from)
 
     for window in windows:
-        train = labelled.filter(pl.col(LABEL).is_not_null() & (pl.col(KNOWN_AT) < window.start))
+        train = labelled.filter(
+            pl.col(LABEL).is_not_null()
+            & (pl.col(decision) < window.start)
+            & (pl.col(KNOWN_AT) < window.start)
+        )
         evaluate = labelled.filter(
             (pl.col(decision) >= window.start) & (pl.col(decision) < window.stop)
         )

@@ -73,6 +73,14 @@ class BaselineRule(BaseModel):
     def _fields_match_the_kind(self) -> BaselineRule:
         if self.kind is RuleKind.THRESHOLD and (self.feature is None or self.threshold is None):
             raise ValueError("пороговое правило обязано назвать признак и порог")
+        if (
+            self.kind is RuleKind.THRESHOLD
+            and self.feature is not None
+            and self.feature.startswith("__")
+        ):
+            raise ValueError(
+                f"признак правила {self.feature!r} — служебная колонка ядра, а не признак решения"
+            )
         if self.kind is RuleKind.CONSTANT and self.constant is None:
             raise ValueError("постоянное правило обязано назвать значение")
         return self
@@ -603,31 +611,147 @@ def _observed(frame: pl.DataFrame, *scores: pl.Series) -> tuple[np.ndarray, ...]
     )
 
 
+def _require_rule_allowed(ledger: SampleLedger, rule: BaselineRule) -> None:
+    """Пороговое правило может читать только объявленный признак момента решения."""
+    if rule.kind is not RuleKind.THRESHOLD:
+        return
+    assert rule.feature is not None
+    allowed = (
+        ledger.allowed_features
+        if ledger.allowed_features is not None
+        else (frozenset(ledger.features) if ledger.features is not None else None)
+    )
+    if allowed is not None and rule.feature not in allowed:
+        raise ValueError(
+            f"признак правила {rule.feature!r} не входит в объявленные признаки момента решения"
+        )
+
+
+def align_scores(
+    frame: pl.DataFrame,
+    scores: pl.DataFrame,
+    *,
+    on: str,
+    value: str | None = None,
+) -> pl.Series:
+    """Выровнять таблицу оценок по ключу единицы решения выборки.
+
+    Отвергает пустые ключи, дубликаты, лишние и недостающие идентификаторы,
+    чтобы перестановка строк в прогнозах не могла тихо исказить метрики.
+    """
+    _require_frame(frame)
+    if type(scores) is not pl.DataFrame:
+        raise ValueError(
+            "для выравнивания по ключу ожидается ровно pl.DataFrame оценок, "
+            f"получено {_type_name(type(scores))}"
+        )
+    if on not in frame.columns:
+        raise ValueError(f"ключевая колонка {on!r} отсутствует в выборке")
+    if on not in scores.columns:
+        raise ValueError(f"ключевая колонка {on!r} отсутствует в таблице оценок")
+    if value is None:
+        if scores.width != 2:
+            raise ValueError(
+                f"таблица оценок без указания value должна иметь ровно 2 колонки, "
+                f"получено {scores.width}"
+            )
+        value = next(col for col in scores.columns if col != on)
+    elif value not in scores.columns or value == on:
+        raise ValueError(
+            f"колонка оценок {value!r} отсутствует в таблице оценок или совпадает с ключом"
+        )
+
+    key_dtype = frame[on].dtype
+    if key_dtype != scores[on].dtype:
+        raise ValueError(
+            f"тип ключевой колонки {on!r} не совпадает: в выборке {key_dtype}, "
+            f"в таблице оценок {scores[on].dtype}"
+        )
+    if key_dtype.is_nested() or key_dtype == pl.Object:
+        raise ValueError(
+            f"тип ключевой колонки {on!r} ({key_dtype}) не подходит для сопоставления по ключу"
+        )
+    if frame[on].null_count():
+        raise ValueError(f"в выборке есть пустые значения ключа {on!r}: выровнять оценки нельзя")
+    if frame[on].n_unique() != frame.height:
+        raise ValueError(f"ключ {on!r} не уникален в выборке: однозначное выравнивание невозможно")
+    if scores[on].null_count():
+        raise ValueError(f"в таблице оценок есть пустые значения ключа {on!r}")
+    if scores[on].n_unique() != scores.height:
+        raise ValueError(f"в таблице оценок есть дубликаты ключа {on!r}")
+
+    expected = set(frame[on].to_list())
+    got = set(scores[on].to_list())
+    missing = expected - got
+    extra = got - expected
+    if missing or extra:
+        raise ValueError(
+            f"ключи оценок по {on!r} не совпадают с выборкой: "
+            f"не хватает {len(missing):,}, лишних {len(extra):,}"
+        )
+    by_key = dict(zip(scores[on].to_list(), scores[value].to_list(), strict=True))
+    return pl.Series(value, [by_key[k] for k in frame[on].to_list()], dtype=scores[value].dtype)
+
+
+def _resolve_scores(
+    what: str,
+    frame: pl.DataFrame,
+    scores: pl.Series | pl.DataFrame,
+    on: str | None,
+) -> pl.Series:
+    if type(scores) is pl.DataFrame:
+        if on is None:
+            raise ValueError(f"{what}: для DataFrame оценок укажите ключевую колонку on=...")
+        return align_scores(frame, scores, on=on)
+    if on is not None:
+        raise ValueError(
+            f"{what}: параметр on={on!r} применим только к DataFrame оценок, а не к Series"
+        )
+    return _require_series(what, scores)
+
+
 def measure_against_baseline(
     ledger: SampleLedger,
     sample: str,
-    scores: pl.Series,
+    scores: pl.Series | pl.DataFrame,
     rule: BaselineRule,
     decision: str = "итоговая оценка",
     costs: Costs | None = None,
+    *,
+    on: str | None = None,
 ) -> Verdict:
     """Измерить на выборке, израсходовав её тем же действием.
 
     Данные берутся ТОЛЬКО через журнал: получить их иначе нельзя, и потому
     измерение не может обойти учёт. Повторный заход блокируется — посмотреть
     метрику, подкрутить порог и посмотреть снова здесь невозможно.
-    """
-    _require_series("оценки", scores)
-    frame = _require_frame(ledger.checkout(sample, Purpose.MEASUREMENT, decision))
-    ledger.require_features()
 
-    if scores.len() != frame.height:
+    Входы проверяются ДО списания выборки: ошибка длины, типов, ключей или
+    необъявленных признаков не сжигает резерв.
+    """
+    if type(scores) not in (pl.Series, pl.DataFrame):
+        _require_series("оценки", scores)
+    if type(rule) is not BaselineRule:
+        raise ValueError(f"ожидается BaselineRule, получено {_type_name(type(rule))}")
+    if costs is not None and type(costs) is not Costs:
+        raise ValueError(f"ожидается Costs или None, получено {_type_name(type(costs))}")
+    if type(decision) is not str or not decision:
+        raise ValueError("решение, ради которого проводится измерение, не названо")
+
+    ledger.require_measurable(sample)
+    frame = _require_frame(ledger._owned_frame(sample))
+    ledger.require_features()
+    _require_rule_allowed(ledger, rule)
+
+    resolved = _resolve_scores("оценки", frame, scores, on)
+    if resolved.len() != frame.height:
         raise ValueError(
-            f"предсказаний {scores.len():,}, а строк в выборке {frame.height:,}: "
+            f"предсказаний {resolved.len():,}, а строк в выборке {frame.height:,}: "
             "оценки не выровнены по единице решения"
         )
 
-    labels, model, baseline = _observed(frame, scores, rule.score(frame))
+    labels, model, baseline = _observed(frame, resolved, rule.score(frame))
+    ledger.measure(sample, decision)
 
     return Verdict(
         sample=sample,
@@ -776,11 +900,13 @@ class Contrast:
 def measure_contrast(
     ledger: SampleLedger,
     sample: str,
-    left_scores: pl.Series,
-    right_scores: pl.Series,
+    left_scores: pl.Series | pl.DataFrame,
+    right_scores: pl.Series | pl.DataFrame,
     left_name: str,
     right_name: str,
     decision: str = "сравнение двух постановок",
+    *,
+    on: str | None = None,
 ) -> Contrast:
     """Сравнить две постановки на одной выборке, израсходовав её один раз.
 
@@ -792,19 +918,29 @@ def measure_contrast(
     ЖЕ набору строк. Непарный дал бы интервал шире истинного, сложив в него
     разброс выборки, который у обеих постановок общий и потому сокращается.
     """
-    _require_series(f"оценки {left_name!r}", left_scores)
-    _require_series(f"оценки {right_name!r}", right_scores)
-    frame = _require_frame(ledger.checkout(sample, Purpose.MEASUREMENT, decision))
+    if type(left_scores) not in (pl.Series, pl.DataFrame):
+        _require_series(f"оценки {left_name!r}", left_scores)
+    if type(right_scores) not in (pl.Series, pl.DataFrame):
+        _require_series(f"оценки {right_name!r}", right_scores)
+    if type(decision) is not str or not decision:
+        raise ValueError("решение, ради которого проводится измерение, не названо")
+
+    ledger.require_measurable(sample)
+    frame = _require_frame(ledger._owned_frame(sample))
     ledger.require_features()
 
-    for name, scores in ((left_name, left_scores), (right_name, right_scores)):
+    resolved_left = _resolve_scores(f"оценки {left_name!r}", frame, left_scores, on)
+    resolved_right = _resolve_scores(f"оценки {right_name!r}", frame, right_scores, on)
+
+    for name, scores in ((left_name, resolved_left), (right_name, resolved_right)):
         if scores.len() != frame.height:
             raise ValueError(
                 f"у постановки {name!r} предсказаний {scores.len():,}, а строк "
                 f"в выборке {frame.height:,}: оценки не выровнены по единице решения"
             )
 
-    labels, left, right = _observed(frame, left_scores, right_scores)
+    labels, left, right = _observed(frame, resolved_left, resolved_right)
+    ledger.measure(sample, decision)
     result = _compare(
         "разрешающая способность",
         discrimination,
@@ -880,7 +1016,19 @@ def segment_bias(
     Сегменты меньше `min_rows` не рассматриваются: на них смещение неотличимо
     от случайности, и включать их значило бы наполнить список шумом.
     """
-    labelled = frame.with_columns(scores.alias("__score")).filter(pl.col(LABEL).is_not_null())
+    _require_frame(frame)
+    _require_series("оценки", scores)
+    if scores.len() != frame.height:
+        raise ValueError(
+            f"предсказаний {scores.len():,}, а строк в выборке {frame.height:,}: "
+            "оценки не выровнены по единице решения"
+        )
+    score_ok = pl.col("__score").is_not_null()
+    if scores.dtype.is_float():
+        score_ok = score_ok & pl.col("__score").is_finite()
+    labelled = frame.with_columns(scores.alias("__score")).filter(
+        pl.col(LABEL).is_not_null() & score_ok
+    )
     found: list[Segment] = []
 
     for feature in features:
@@ -1023,6 +1171,9 @@ def stability_across_windows(
         # Ревью `da79e10`: пустое решение проходило первый проход и падало на
         # записи выбора, после обращений аудита. Требование то же, что у `Access`.
         raise ValueError("решение, ради которого расходуются окна, не названо")
+    if type(rule) is not BaselineRule:
+        raise ValueError(f"ожидается BaselineRule, получено {_type_name(type(rule))}")
+    _require_rule_allowed(ledger, rule)
 
     for window, prediction in predictions.items():
         if type(prediction) is not Prediction:

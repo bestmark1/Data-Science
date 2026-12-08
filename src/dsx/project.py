@@ -274,6 +274,11 @@ class SplitForm(BaseModel):
         names = [w.name for w in self.windows]
         if len(names) != len(set(names)):
             raise ValueError(f"имена окон должны быть различны, объявлено: {names}")
+        if "резерв" in names:
+            raise ValueError(
+                "имя окна 'резерв' зарезервировано за измерительной выборкой: "
+                "одноимённое окно перепутало бы учёт выборок"
+            )
         return self
 
     @model_validator(mode="after")
@@ -473,6 +478,18 @@ class ProjectForm(BaseModel):
                 "Верно ли, что вмешательство одно на все виды события? (иначе модель "
                 "предсказывает не то, чем управляют)"
             )
+        known_columns = {c.name for c in self.columns}
+        for column in self.columns:
+            if (
+                column.role in (Role.DEADLINE, Role.FEATURE)
+                and column.value_as_of
+                and column.value_as_of not in known_columns
+            ):
+                questions.append(
+                    f"Верно ли, что значение {column.name!r} зафиксировано на момент "
+                    f"{column.value_as_of!r}? Такой колонки в схеме нет, поэтому сверить "
+                    "пересмотр после решения ядру нечем"
+                )
         return tuple(questions)
 
     def declaration_count(self) -> int:

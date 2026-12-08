@@ -16,7 +16,7 @@ from dsx.samples import _as_polars_sees
 
 FORM = textwrap.dedent("""
     title: "Проверочный проект"
-    observed_until: 2025-01-01T00:00:00
+    observed_until: 2025-08-01T00:00:00
     observed_until_source: "конец генерации проверочного мира"
     columns:
       - {name: entity_id, role: entity_id}

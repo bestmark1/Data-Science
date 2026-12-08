@@ -321,7 +321,8 @@ def test_a_window_already_measured_spends_no_other_window() -> None:
     """Ревью `ab5d402`: P7 известен заранее, а отказ по второму окну наступал
     после расходования первого. Допустимость выбора проверяется до расхода."""
     sl = _ledger()
-    fits = {w: sl.training(w, f"обучение на {w}") for w in ("w0", "w1")}
+    fit_w0 = sl.training("w0", "обучение на w0")
+    fits = {"w0": fit_w0, "w1": fit_w0}
     sl.measure("w1", "итоговое измерение на w1")
 
     with pytest.raises(Blocked, match="P7"):
@@ -331,7 +332,8 @@ def test_a_window_already_measured_spends_no_other_window() -> None:
 
 def test_an_override_of_p7_still_lets_the_windows_be_spent() -> None:
     sl = _ledger()
-    fits = {w: sl.training(w, f"обучение на {w}") for w in ("w0", "w1")}
+    fit_w0 = sl.training("w0", "обучение на w0")
+    fits = {"w0": fit_w0, "w1": fit_w0}
     sl.measure("w1", "итоговое измерение на w1")
     sl._overrides.override("P7", reason="проверка механизма", author="тест")  # noqa: SLF001
 
