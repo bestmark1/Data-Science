@@ -45,6 +45,24 @@ from dsx.task import (
     require_supported,
 )
 
+FEATURE_ONLY_FIELDS: frozenset[str] = frozenset(
+    {
+        "window_lookback_days",
+        "window_lag_days",
+        "window_source",
+        "window_clock",
+        "direction",
+        "measured_at",
+    }
+)
+"""Поля `ColumnForm`, которые `ColumnSpec` запрещает вне роли `feature`.
+
+`window_*` и `direction` запрещены напрямую (`_only_features_have_windows`,
+`_only_features_have_a_direction`), `measured_at` — транзитивно через
+`_measured_at_needs_a_window`. Используется и при временной подстановке
+не-`feature` роли контроля в пробе, и в `_form_identity` при снятии контроля.
+"""
+
 # Известные пояснения к строкам проверок, чтобы отказ называл первопричину в ядре.
 KNOWN_SILENCE_NOTES: dict[Finding, tuple[str, str]] = {
     Finding.VALUE_REVISED_AFTER_DECISION: (
@@ -433,8 +451,11 @@ def _build_project_form(
                 except ValueError:
                     return None, f"недопустимая роль контроля {ctrl_role_raw!r} для {ctrl_col!r}"
                 payload["role"] = new_role.value
-                if new_role is not Role.FEATURE and "availability" not in item:
-                    payload["availability"] = Availability.UNKNOWN.value
+                if new_role is not Role.FEATURE:
+                    if "availability" not in item:
+                        payload["availability"] = Availability.UNKNOWN.value
+                    for field in FEATURE_ONLY_FIELDS:
+                        payload.pop(field, None)
         patched_columns.append(payload)
 
     if ctrl_col and not found_ctrl:

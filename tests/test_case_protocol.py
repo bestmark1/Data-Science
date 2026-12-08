@@ -2626,3 +2626,115 @@ def test_a_folded_scalar_is_read_the_same_wherever_it_stands(
     prereg = _prereg(tmp_path, _digests(project) + CONTROLS + "\n" + block, challenger=False)
 
     assert _guarded_calls(project, prereg) == (1 if passes else 0), f"{style}, {where}"
+
+
+def test_removing_a_feature_control_may_drop_feature_only_fields(tmp_path) -> None:
+    """Кейс 21: `ColumnSpec` запрещает окно признака, направление и `measured_at` вне `feature`.
+
+    При снятии контроля `feature → ignored` их приходится удалять; отпечаток
+    формы обязан считать такое снятие законным, иначе чистый прогон невозможен.
+    """
+    base = RICH_FORM + "  - {name: sampled_at, role: measured_at, temporal: instant}\n"
+    with_window = base.replace(
+        "{name: at_night, role: feature}",
+        "{name: at_night, role: feature, availability: at_decision, source_of_claim: тест, "
+        "window_lookback_days: 0, window_source: тест, direction: increases, "
+        "measured_at: sampled_at, value_as_of: received_at}",
+    )
+    removed_clean = base.replace(
+        "{name: at_night, role: feature}",
+        "{name: at_night, role: ignored, availability: at_decision, source_of_claim: тест, "
+        "value_as_of: received_at}",
+    )
+    project, prereg = _with_form(tmp_path, with_window)
+    preflight(project, prereg)
+    save_control_run(project, prereg, ["sentinel_as_value"])
+
+    (project / "project.yaml").write_text(removed_clean, encoding="utf-8")
+    снят = _prereg(tmp_path, _digests(project) + CONTROLS + _spent(True))
+    preflight(project, снят)
+
+
+def test_restoring_an_ignored_control_to_feature_may_add_feature_only_fields(tmp_path) -> None:
+    """Обратный переход `ignored → feature`: добавление `window_*`/`measured_at` законно."""
+    base = RICH_FORM + "  - {name: sampled_at, role: measured_at, temporal: instant}\n"
+    hidden = base.replace(
+        "{name: at_night, role: feature}",
+        "{name: at_night, role: ignored, availability: at_decision, source_of_claim: тест, "
+        "value_as_of: received_at}",
+    )
+    restored = base.replace(
+        "{name: at_night, role: feature}",
+        "{name: at_night, role: feature, availability: at_decision, source_of_claim: тест, "
+        "window_lookback_days: 0, window_source: тест, direction: increases, "
+        "measured_at: sampled_at, value_as_of: received_at}",
+    )
+    project = _project(tmp_path)
+    (project / "project.yaml").write_text(hidden, encoding="utf-8")
+    prereg = _prereg(tmp_path, _digests(project) + IGNORED_CONTROL)
+    save_control_run(project, prereg, ["sentinel_as_value"])
+
+    (project / "project.yaml").write_text(restored, encoding="utf-8")
+    снят = _prereg(tmp_path, _digests(project) + IGNORED_CONTROL + _spent(True))
+    preflight(project, снят)
+
+
+@pytest.mark.parametrize(
+    ("что", "строка"),
+    [
+        (
+            "value_as_of",
+            "{name: at_night, role: ignored, availability: at_decision, source_of_claim: тест, "
+            "value_as_of: closed_at}",
+        ),
+        (
+            "availability",
+            "{name: at_night, role: ignored, availability: unknown, source_of_claim: тест, "
+            "value_as_of: received_at}",
+        ),
+        (
+            "source_of_claim",
+            "{name: at_night, role: ignored, availability: at_decision, source_of_claim: другое, "
+            "value_as_of: received_at}",
+        ),
+    ],
+)
+def test_removing_a_feature_control_still_catches_other_field_changes(
+    tmp_path, что: str, строка: str
+) -> None:
+    """Отрицательный контроль: правка не-feature-only полей при снятии ловится."""
+    base = RICH_FORM + "  - {name: sampled_at, role: measured_at, temporal: instant}\n"
+    with_window = base.replace(
+        "{name: at_night, role: feature}",
+        "{name: at_night, role: feature, availability: at_decision, source_of_claim: тест, "
+        "window_lookback_days: 0, window_source: тест, measured_at: sampled_at, "
+        "value_as_of: received_at}",
+    )
+    tampered = base.replace("{name: at_night, role: feature}", строка)
+    project, prereg = _with_form(tmp_path, with_window)
+    save_control_run(project, prereg, ["sentinel_as_value"])
+
+    (project / "project.yaml").write_text(tampered, encoding="utf-8")
+    снят = _prereg(tmp_path, _digests(project) + CONTROLS + _spent(True))
+
+    with pytest.raises(OutOfOrder) as отказ:
+        preflight(project, снят)
+    assert "форма изменилась" in str(отказ.value), f"не поймана правка {что}"
+
+
+def test_non_feature_control_transition_does_not_drop_feature_only_fields(tmp_path) -> None:
+    """Переход `group_id → ignored` не пересекает `feature`: `FEATURE_ONLY_FIELDS` не слепы."""
+    form_a = RICH_FORM.replace(
+        "{name: at_night, role: feature}",
+        "{name: at_night, role: group_id, window_source: источник_а}",
+    )
+    form_b = RICH_FORM.replace(
+        "{name: at_night, role: feature}",
+        "{name: at_night, role: ignored, window_source: источник_б}",
+    )
+    p = tmp_path / "project.yaml"
+    p.write_text(form_a, encoding="utf-8")
+    roles = {"at_night": ("group_id", "ignored")}
+    до = _form_identity(p, roles)
+    p.write_text(form_b, encoding="utf-8")
+    assert _form_identity(p, roles) != до

@@ -45,7 +45,11 @@ from pydantic import (
 )
 
 from dsx.roles import Role
-from protocol.probe import probe_control_reachability, validate_project_form
+from protocol.probe import (
+    FEATURE_ONLY_FIELDS,
+    probe_control_reachability,
+    validate_project_form,
+)
 
 FROM_CASE = 21
 """Кейс, с которого действует проверка порядка.
@@ -413,8 +417,11 @@ def _form_with_sibling_controls(
             if name in sibling_roles:
                 updated = dict(item)
                 updated["role"] = sibling_roles[name]
-                if sibling_roles[name] != Role.FEATURE.value and "availability" not in item:
-                    updated["availability"] = "unknown"
+                if sibling_roles[name] != Role.FEATURE.value:
+                    if "availability" not in item:
+                        updated["availability"] = "unknown"
+                    for field in FEATURE_ONLY_FIELDS:
+                        updated.pop(field, None)
                 patched_columns.append(updated)
                 continue
         patched_columns.append(item)
@@ -495,8 +502,9 @@ def evidence_against_artifacts(project: Path, prereg: Path) -> list[str]:
     if evidence.get("form") != _form_identity(project / "project.yaml", _control_roles(prereg)):
         problems.append(
             "форма изменилась не только снятием контролей — доказательство получено на "
-            "другой форме; отпечаток слеп лишь к роли контрольной колонки, пока та равна "
-            f"объявленной в §5 либо `{CLEAN_ROLE}`"
+            "другой форме; отпечаток слеп лишь к роли контрольной колонки (и к полям "
+            "только для `feature` при переходе через границу `feature ↔ не-feature`), "
+            f"пока роль равна объявленной в §5 либо `{CLEAN_ROLE}`"
         )
     return problems
 
@@ -1175,7 +1183,7 @@ def _protocol_keys(path: Path) -> tuple[str, ...]:
     return PROTOCOL_KEYS
 
 
-def _form_identity(form_path: Path, control_roles: dict[str, str]) -> str:
+def _form_identity(form_path: Path, control_roles: dict[str, tuple]) -> str:
     """Отпечаток формы, слепой РОВНО к одному разрешённому переходу.
 
     Законное снятие контроля меняет форму — и сравнивать её отпечаток целиком
@@ -1187,13 +1195,32 @@ def _form_identity(form_path: Path, control_roles: dict[str, str]) -> str:
     третья в отпечаток входит и его меняет. Прежняя версия опускала роль
     контрольной колонки безусловно, и перевод `feature → outcome` проходил как
     снятие — блокирующая находка третьего ревью.
+
+    Когда разрешённый переход пересекает границу `feature ↔ не-feature`,
+    `ColumnSpec` запрещает поля окна признака, направления и `measured_at` вне
+    роли `feature`. Поэтому у такой снимаемой колонки опускаются и
+    `FEATURE_ONLY_FIELDS`; прочие поля (`availability`, `value_as_of`,
+    `source_of_claim`, `temporal` и т.д.) остаются в отпечатке.
+
+    НАЗВАННЫЙ ПРЕДЕЛ: отпечаток хранится одним 12-значным хешем, поэтому для
+    совпадения контрольной и чистой форм `FEATURE_ONLY_FIELDS` опускаются
+    симметрично на обоих концах перехода `crosses_feature`. Если контрольная
+    колонка ещё стоит в роли `feature`, правка её `window_*` / `direction` /
+    `measured_at` отпечаток не изменит.
     """
     form = yaml.safe_load(form_path.read_text(encoding="utf-8")) or {}
     columns = []
     for column in form.get("columns", []):
         разрешённые = control_roles.get(column.get("name"))
         снимаемая = разрешённые is not None and column.get("role") in разрешённые
-        columns.append({k: v for k, v in column.items() if not (снимаемая and k == "role")})
+        if снимаемая:
+            crosses_feature = Role.FEATURE.value in разрешённые and any(
+                role != Role.FEATURE.value for role in разрешённые
+            )
+            drop = FEATURE_ONLY_FIELDS | {"role"} if crosses_feature else {"role"}
+            columns.append({k: v for k, v in column.items() if k not in drop})
+        else:
+            columns.append(column)
     skeleton = {**{k: v for k, v in form.items() if k != "columns"}, "columns": columns}
     return hashlib.sha256(
         yaml.safe_dump(skeleton, allow_unicode=True, sort_keys=True).encode("utf-8")
