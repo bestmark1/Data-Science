@@ -107,7 +107,9 @@ def test_every_recent_case_is_in_the_author_error_ledger() -> None:
 HANDOFF = DOCS / "handoff.md"
 
 CASES_DONE = re.compile(r"Кейсов проведено: (\d+)")
-BENCH = re.compile(r"(\d+) кейса, (\d+) требований из (\d+) покрыто, (\d+) отрицательных контролей")
+BENCH = re.compile(
+    r"(\d+) кейс\S*, (\d+) требований из (\d+) покрыто, (\d+) отрицательных контролей"
+)
 
 
 def test_handoff_names_the_last_case() -> None:

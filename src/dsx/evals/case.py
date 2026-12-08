@@ -66,6 +66,7 @@ class Finding(StrEnum):
     UNUSABLE_TRAINING_PART = "unusable_training_part"
     UNUSABLE_MEASURED_PART = "unusable_measured_part"
     WINDOWS_OVERLAP = "windows_overlap"
+    FEATURE_SHIFT_IN_RESERVE = "feature_shift_in_reserve"
 
 
 class Expectation(BaseModel):

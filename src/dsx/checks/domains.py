@@ -58,6 +58,7 @@ DOMAINS: dict[str, Domain] = {
     "N14.min_share": Domain(0.0, 1.0, SHARE),
     "N16.share": Domain(0.0, 1.0, SHARE),
     "N18.floor": Domain(0.0, 1.0, SHARE),
+    "N19.share": Domain(0.0, 1.0, SHARE),
     "N5.floor": Domain(0.0, 1.0, SHARE),
     "S10.share": Domain(0.0, 1.0, SHARE),
     "S9.share": Domain(0.0, 1.0, SHARE),
@@ -69,6 +70,7 @@ DOMAINS: dict[str, Domain] = {
     "N8.floor": Domain(0.0, 0.5, STRENGTH),
     # --- кратности ------------------------------------------------------
     "N17.ratio": Domain(1.0, None, TIMES),
+    "N19.ratio": Domain(1.0, None, TIMES),
     "N3.ratio": Domain(1.0, None, TIMES),
     "N4.ratio": Domain(1.0, None, TIMES),
     "N6.excess": Domain(1.0, None, TIMES),

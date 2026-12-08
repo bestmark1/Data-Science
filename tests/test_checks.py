@@ -156,3 +156,99 @@ def test_association_matches_when_nulls_are_removed_by_hand() -> None:
     mask = labels.is_not_null()
 
     assert association(values, labels) == association(values.filter(mask), labels.filter(mask))
+
+
+# --- сдвиг распределения признаков в резерве (N19 / DS-013) -----------------
+
+
+def test_n19_does_not_read_reserve_labels() -> None:
+    """DS-013: N19 обязана работать без доступа к меткам резерва."""
+    from tests.harness import context_for
+
+    from dsx.checks.drift import FeatureShiftInReserve
+    from dsx.evals.case import Finding
+    from dsx.evals.registry import Bundle
+    from dsx.evals.world import World, build_world
+    from dsx.label import LABEL
+    from dsx.roles import Availability, ColumnSpec, Role, Schema
+    from dsx.split import SplitResult
+
+    bundle = BY_ID["reserve-discrete-mode-shift"]
+    ctx = context_for(bundle)
+    assert ctx.split is not None and ctx.split.reserved is not None
+    # Убираем метку из резерва полностью — проверка не должна её читать.
+    labelless_reserve = ctx.split.reserved.drop(LABEL)
+    blind_split = SplitResult(parts=ctx.split.parts, reserved=labelless_reserve)
+    blind_ctx = Context(ctx.world, ctx.outcome, ctx.task, blind_split, ctx.observed_until)
+
+    signals = FeatureShiftInReserve().run(blind_ctx)
+    assert [s.finding for s in signals] == [Finding.FEATURE_SHIFT_IN_RESERVE]
+    assert "tariff" in signals[0].detail
+
+    # Высококардинальная колонка свободного текста (все значения уникальны) не
+    # должна вызывать ложную тревогу по новым категориям.
+    world = build_world()
+    free_text = world.main.with_columns(world.main["entity_id"].alias("note_id"))
+    schema = Schema(
+        columns=[
+            *world.schema.columns,
+            ColumnSpec(
+                name="note_id",
+                role=Role.FEATURE,
+                value_as_of="decided_at",
+                availability=Availability.AT_DECISION,
+                source_of_claim="тест",
+            ),
+        ]
+    )
+    clean_bundle = BY_ID["clean-baseline"]
+    note_bundle = Bundle(
+        case=clean_bundle.case,
+        build=lambda: World(frames={**world.frames, "main": free_text}, schema=schema),
+        outcome=clean_bundle.outcome,
+    )
+    assert FeatureShiftInReserve().run(context_for(note_bundle)) == []
+
+
+def test_n19_handles_float_nan_without_false_alarm() -> None:
+    """Регрессия P1: IEEE NaN в Float64 не должен давать ложный сигнал в N19."""
+    import numpy as np
+    import polars as pl
+    from tests.harness import context_for
+
+    from dsx.checks.drift import FeatureShiftInReserve
+    from dsx.evals.registry import Bundle
+    from dsx.evals.world import World, build_world
+    from dsx.roles import Availability, ColumnSpec, Role, Schema
+    from dsx.split import SplitResult
+
+    world = build_world()
+    rng = np.random.default_rng(77)
+    vals = rng.uniform(0.0, 10.0, world.main.height).astype(np.float64)
+    vals[rng.random(world.main.height) < 0.25] = np.nan
+
+    frame = world.main.with_columns(pl.Series("has_nan", vals))
+    schema = Schema(
+        columns=[
+            *world.schema.columns,
+            ColumnSpec(
+                name="has_nan",
+                role=Role.FEATURE,
+                value_as_of="decided_at",
+                availability=Availability.AT_DECISION,
+                source_of_claim="тест",
+            ),
+        ]
+    )
+    clean_bundle = BY_ID["clean-baseline"]
+    nan_bundle = Bundle(
+        case=clean_bundle.case,
+        build=lambda: World(frames={**world.frames, "main": frame}, schema=schema),
+        outcome=clean_bundle.outcome,
+    )
+    ctx = context_for(nan_bundle)
+    assert ctx.split is not None and ctx.split.reserved is not None
+    # Однооконный сплит: `already_incomparable` пуст, N19 проверяет `has_nan` напрямую.
+    one_window_split = SplitResult(parts=[ctx.split.parts[-1]], reserved=ctx.split.reserved)
+    one_ctx = Context(ctx.world, ctx.outcome, ctx.task, one_window_split, ctx.observed_until)
+    assert FeatureShiftInReserve().run(one_ctx) == []

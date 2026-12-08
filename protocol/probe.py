@@ -104,6 +104,7 @@ _COLUMN_SCOPED_FINDINGS = frozenset(
         Finding.DIRECTION_CONTRADICTS_DOMAIN,
         Finding.UNSTABLE_FEATURE_RELATION,
         Finding.INCOMPARABLE_SUPPORT,
+        Finding.FEATURE_SHIFT_IN_RESERVE,
         Finding.UNDECLARED_GROUP,
         Finding.INFORMATIVE_UNOBSERVABILITY,
         Finding.UNDECLARED_COLUMN,
@@ -186,6 +187,7 @@ def _signal_matches_column(
         Finding.FEATURE_AFTER_DECISION,
         Finding.DIRECTION_CONTRADICTS_DOMAIN,
         Finding.INCOMPARABLE_SUPPORT,
+        Finding.FEATURE_SHIFT_IN_RESERVE,
     ):
         return detail.startswith(f"признак {quoted} ")
     if expected is Finding.UNDECLARED_AVAILABILITY:
@@ -1259,6 +1261,7 @@ def _synthesize_frame(
                 Finding.DIRECTION_CONTRADICTS_DOMAIN,
                 Finding.FEATURE_AFTER_DECISION,
                 Finding.INCOMPARABLE_SUPPORT,
+                Finding.FEATURE_SHIFT_IN_RESERVE,
                 Finding.POST_TREATMENT_MISSINGNESS,
             ):
                 data[name] = base["lead_days"].cast(pl.Float64).alias(name)
@@ -2237,6 +2240,34 @@ def _inject_data_defect(
                     .otherwise(pl.col(target).cast(pl.Float64))
                     .alias(target)
                 )
+            return [(updated, None)]
+        return [(frame, None)]
+
+    if expected is Finding.FEATURE_SHIFT_IN_RESERVE:
+        targets = [ctrl_col] if ctrl_col else [c.name for c in schema.usable_features()]
+        if targets and decision_col:
+            origin = frame[decision_col].min()
+            if not isinstance(origin, dt.date):
+                return [(frame, None)]
+            res_start = origin + dt.timedelta(days=pf.split.reserve_from_day)
+            updated = frame
+            for target in targets:
+                if target in structural_cols or target not in updated.columns:
+                    continue
+                if updated[target].dtype.is_numeric():
+                    updated = updated.with_columns(
+                        pl.when(pl.col(decision_col) >= res_start)
+                        .then(pl.lit(999_999.0))
+                        .otherwise(pl.col(target).cast(pl.Float64))
+                        .alias(target)
+                    )
+                elif updated[target].dtype == pl.String:
+                    updated = updated.with_columns(
+                        pl.when(pl.col(decision_col) >= res_start)
+                        .then(pl.lit("__dsx_reserve_shift__"))
+                        .otherwise(pl.col(target))
+                        .alias(target)
+                    )
             return [(updated, None)]
         return [(frame, None)]
 

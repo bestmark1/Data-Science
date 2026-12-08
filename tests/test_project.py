@@ -402,3 +402,32 @@ def test_a_competing_task_must_name_the_kind_it_predicts(tmp_path) -> None:
 
     with pytest.raises(ValidationError, match="предсказываемый вид не назван"):
         load(path)
+
+
+def test_ignored_column_with_availability_is_excluded_from_feature_questions() -> None:
+    """DS-014: снятый контроль в роли `ignored` не должен попадать в вопросы о признаках.
+
+    После снятия `value_revised_after_decision`-контроля колонка получает `role: ignored`,
+    но для отпечатка `_form_identity` сохраняет `availability: at_decision` и `value_as_of`.
+    Ядро не использует `ignored`-колонки и не должно спрашивать владельца данных о них.
+    """
+    base = form()
+    base_questions = base.unverifiable_by_kind()["признаки"]
+    base_share = base.feature_uncertainty_share()
+
+    with_spent_control = form(
+        columns=[
+            *base.model_dump(mode="json")["columns"],
+            {
+                "name": "spent_leak",
+                "role": "ignored",
+                "availability": "at_decision",
+                "source_of_claim": "снятый контроль",
+                "value_as_of": "event_at",
+            },
+        ]
+    )
+
+    assert with_spent_control.unverifiable_by_kind()["признаки"] == base_questions
+    assert all("spent_leak" not in q for q in with_spent_control.unverifiable_declarations())
+    assert with_spent_control.feature_uncertainty_share() < base_share

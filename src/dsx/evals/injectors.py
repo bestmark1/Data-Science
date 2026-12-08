@@ -889,3 +889,172 @@ def event_recording_stops(
         )
         .drop("_struck")
     )
+
+
+def _reserve_cut(frame: pl.DataFrame, share_before: float = 0.88) -> dt.datetime:
+    """Граница резерва стенда (`tests/harness.py`: 88% периода мира)."""
+    lo, hi = frame["decided_at"].min(), frame["decided_at"].max()
+    span = max((hi - lo).days, 4)
+    return lo + dt.timedelta(days=int(span * share_before))
+
+
+def reserve_discrete_mode_shift(world: World, seed: int = 51) -> World:
+    """Сдвиг моды дискретного числового признака на границе резерва (кейс 21).
+
+    Воспроизводит повышение тарифа `towing_fee` в Норфолке (`$155 → $200`):
+    до резерва значение `200.0` встречается в 0.5% строк, а в резерве прыгает
+    до 45%, при неизменных окнах `w0..w2` и неизменной метке.
+    """
+    rng = np.random.default_rng(seed)
+    frame = world.main
+    cut = _reserve_cut(frame)
+    in_reserve = (frame["decided_at"] >= cut).to_numpy()
+    u = rng.random(frame.height)
+    tariff = np.where(
+        in_reserve,
+        np.where(u < 0.45, 200.0, 155.0),
+        np.where(u < 0.005, 200.0, 155.0),
+    )
+    column = ColumnSpec(
+        name="tariff",
+        role=Role.FEATURE,
+        value_as_of="decided_at",
+        availability=Availability.AT_DECISION,
+        source_of_claim=SOURCE,
+    )
+    return World(
+        frames={**world.frames, "main": frame.with_columns(pl.Series("tariff", tariff))},
+        schema=_add_column(world.schema, column),
+    )
+
+
+def reserve_moderate_mode_surge(world: World, seed: int = 52) -> World:
+    """Умеренный кратный скачок моды в резерве (12% → 36%, +24 п.п., 3.0×).
+
+    Закрепляет верхнюю границу порогов `N19.share = 0.20` и `N19.ratio = 2.0`:
+    поднятие любого из них выше этой точки перестаёт ловить дефект.
+    """
+    rng = np.random.default_rng(seed)
+    frame = world.main
+    cut = _reserve_cut(frame)
+    in_reserve = (frame["decided_at"] >= cut).to_numpy()
+    u = rng.random(frame.height)
+    tier = np.where(
+        in_reserve,
+        np.where(u < 0.36, "tier_b", np.where(u < 0.70, "tier_a", "tier_c")),
+        np.where(u < 0.12, "tier_b", np.where(u < 0.56, "tier_a", "tier_c")),
+    )
+    column = ColumnSpec(
+        name="tier",
+        role=Role.FEATURE,
+        value_as_of="decided_at",
+        availability=Availability.AT_DECISION,
+        source_of_claim=SOURCE,
+    )
+    return World(
+        frames={**world.frames, "main": frame.with_columns(pl.Series("tier", tier))},
+        schema=_add_column(world.schema, column),
+    )
+
+
+def reserve_unseen_categories(world: World, seed: int = 53) -> World:
+    """Масса новых категорий в резерве: три кода по ~10% каждый (итого ~30%).
+
+    Ни один из трёх новых кодов сам по себе не достигает порога одиночного
+    скачка `0.20`, поэтому срабатывает именно суммарная проверка нового словаря.
+    """
+    rng = np.random.default_rng(seed)
+    frame = world.main
+    cut = _reserve_cut(frame)
+    in_reserve = (frame["decided_at"] >= cut).to_numpy()
+    base = frame["region"].to_numpy()
+    u = rng.random(frame.height)
+    novel = np.where(
+        u < 0.10, "new_a", np.where(u < 0.20, "new_b", np.where(u < 0.30, "new_c", base))
+    )
+    updated = np.where(in_reserve, novel, base)
+    return world.replace_main(frame.with_columns(pl.Series("region", updated)))
+
+
+def reserve_numeric_support_shift(world: World, seed: int = 54) -> World:
+    """Непрерывный числовой признак стабилен на `w0..w2` и уходит в резерве.
+
+    До резерва значения лежат равномерно в [0, 10] (N5 на окнах `w0..w2` молчит),
+    в резерве — в [20, 30] (пересечение 5–95% диапазонов 0%).
+    """
+    rng = np.random.default_rng(seed)
+    frame = world.main
+    cut = _reserve_cut(frame)
+    in_reserve = (frame["decided_at"] >= cut).to_numpy()
+    values = np.where(
+        in_reserve,
+        rng.uniform(20.0, 30.0, frame.height),
+        rng.uniform(0.0, 10.0, frame.height),
+    )
+    column = ColumnSpec(
+        name="score_raw",
+        role=Role.FEATURE,
+        value_as_of="decided_at",
+        availability=Availability.AT_DECISION,
+        source_of_claim=SOURCE,
+    )
+    return World(
+        frames={**world.frames, "main": frame.with_columns(pl.Series("score_raw", values))},
+        schema=_add_column(world.schema, column),
+    )
+
+
+def clean_mild_reserve_feature_drift(world: World, seed: int = 55) -> World:
+    """Отрицательный контроль к N19: допустимые колебания долей в резерве.
+
+    Два признака закрепляют оба порога снизу:
+    - `dominant_tier`: доминирующая категория сдвигается с 42% до 68%
+      (+26 п.п. >= 0.20, но кратность ~1.62× < `ratio = 2.0`);
+    - `small_tier`: редкая категория растёт с 10% до 25%
+      (кратность 2.5× >= 2.0, но прирост +15 п.п. < `share = 0.20`).
+    """
+    rng = np.random.default_rng(seed)
+    frame = world.main
+    cut = _reserve_cut(frame)
+    in_reserve = (frame["decided_at"] >= cut).to_numpy()
+    u1 = rng.random(frame.height)
+    u2 = rng.random(frame.height)
+    dominant = np.where(
+        in_reserve,
+        np.where(u1 < 0.68, "main", "other"),
+        np.where(u1 < 0.42, "main", "other"),
+    )
+    small = np.where(
+        in_reserve,
+        np.where(u2 < 0.25, "alt", np.where(u2 < 0.62, "base_a", "base_b")),
+        np.where(u2 < 0.10, "alt", np.where(u2 < 0.55, "base_a", "base_b")),
+    )
+    schema = _add_column(
+        _add_column(
+            world.schema,
+            ColumnSpec(
+                name="dominant_tier",
+                role=Role.FEATURE,
+                value_as_of="decided_at",
+                availability=Availability.AT_DECISION,
+                source_of_claim=SOURCE,
+            ),
+        ),
+        ColumnSpec(
+            name="small_tier",
+            role=Role.FEATURE,
+            value_as_of="decided_at",
+            availability=Availability.AT_DECISION,
+            source_of_claim=SOURCE,
+        ),
+    )
+    return World(
+        frames={
+            **world.frames,
+            "main": frame.with_columns(
+                pl.Series("dominant_tier", dominant),
+                pl.Series("small_tier", small),
+            ),
+        },
+        schema=schema,
+    )

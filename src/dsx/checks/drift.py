@@ -1097,6 +1097,185 @@ class ObservabilityHoldsOverTime:
         ]
 
 
+def _value_counts_map(series: pl.Series) -> dict[object, int]:
+    """Словарь частот непустых значений без соединений."""
+    counts = series.value_counts()
+    return dict(zip(counts[series.name].to_list(), counts["count"].to_list(), strict=True))
+
+
+@dataclass(frozen=True)
+class FeatureShiftInReserve:
+    """N19. Сдвиг распределения признака на границе резерва (DS-013).
+
+    Двадцать первый кейс (Норфолк): на всех трёх окнах `w0..w2` базовая плата
+    `towing_fee` держалась на `$155` (95.6%), а `$200` встречалось 14 раз
+    (0.17%). На границе резерва город повысил тариф до `$200`, и 55.6% резерва
+    попали в редкий режим обучения — `TabPFN v3.5` потерял 15.8 п.п. ROC AUC,
+    а проверка N5 промолчала, потому что сравнивает только окна `w0..w2` по
+    5–95% числовому размаху.
+
+    Проверка НЕ читает метку резерва (`LABEL`) — только значения объявленных
+    `at_decision` признаков между дорезервной историей и резервом:
+
+    1. Режимный скачок отдельного значения (числового или категориального):
+       прирост доли `p_res - p_ref` не ниже `share` (и 3σ шума) при кратном
+       росте не ниже `ratio` (или появлении нового значения из нуля).
+    2. Масса новых категорий (для нечисловых признаков со стабильным словарём
+       в обучении, где доля одноразовых значений ниже 5%): суммарная доля
+       строк резерва на значениях, отсутствующих в обучении, не ниже `share`.
+    3. Сдвиг числового диапазона в резерве: пересечение 5–95% интервалов
+       дорезервной истории и резерва ниже порога `ComparableSupport.floor`.
+    """
+
+    requirement: str = "N19"
+    premises: frozenset[Premise] = frozenset({Premise.UNIVERSAL})
+    detects: frozenset[Finding] = frozenset({Finding.FEATURE_SHIFT_IN_RESERVE})
+
+    share: float = 0.20
+    """Минимальная доля массы резерва, перешедшая в выросшее или новое значение."""
+
+    ratio: float = 2.0
+    """Минимальная кратность роста доли отдельного значения `p_res / p_ref`."""
+
+    def _reference_frame(self, split: SplitResult) -> pl.DataFrame | None:
+        if not split.parts:
+            return None
+        pieces: list[pl.DataFrame] = []
+        first_train = split.parts[0].train
+        if first_train is not None and first_train.height:
+            pieces.append(first_train)
+        pieces.extend(part.evaluate for part in split.parts if part.evaluate.height)
+        if not pieces:
+            return None
+        return pl.concat(pieces, how="vertical_relaxed")
+
+    def run(self, context: Context) -> list[Signal]:
+        split = _require_split(context)
+        if split.reserved is None or split.reserved.height < MIN_ROWS:
+            raise NotApplicable(
+                f"резерв отсутствует либо меньше {MIN_ROWS} строк: сдвиг признаков в резерве "
+                "проверить не на чем"
+            )
+        reference = self._reference_frame(split)
+        if reference is None or reference.height < MIN_ROWS:
+            raise NotApplicable(
+                f"дорезервная история меньше {MIN_ROWS} строк: сравнить резерв не с чем"
+            )
+
+        declared = sorted(_numeric_features(context))
+        if not declared:
+            return []
+
+        # Признаки, уже названные N5 несопоставимыми между окнами `w0..w2`,
+        # повторно на границе резерва не дублируем (тот же принцип, что в N4).
+        window_frames = [(p.name, p.evaluate) for p in split.parts if p.evaluate.height >= MIN_ROWS]
+        already_incomparable = (
+            set(incomparable(context, window_frames, ComparableSupport.floor))
+            if len(window_frames) >= 2
+            else set()
+        )
+
+        signals: list[Signal] = []
+        for name in declared:
+            if name in already_incomparable:
+                continue
+            if name not in reference.columns or name not in split.reserved.columns:
+                continue
+            ref_s = reference[name].drop_nulls()
+            res_s = split.reserved[name].drop_nulls()
+            if ref_s.dtype.is_float():
+                ref_s = ref_s.drop_nans()
+            if res_s.dtype.is_float():
+                res_s = res_s.drop_nans()
+            if ref_s.len() < MIN_ROWS or res_s.len() < MIN_ROWS:
+                continue
+            # Даты и отметки времени во временном сплите по определению сдвинуты
+            # в будущее относительно обучения — не трактуем их как категории.
+            if ref_s.dtype.is_temporal():
+                continue
+
+            n_ref = ref_s.len()
+            n_res = res_s.len()
+            ref_counts = _value_counts_map(ref_s)
+            res_counts = _value_counts_map(res_s)
+
+            # 1. Скачок моды / отдельного значения (числового или категориального).
+            surges: list[tuple[object, float, float, float, int, int]] = []
+            for value, c_res in res_counts.items():
+                c_ref = ref_counts.get(value, 0)
+                p_ref = c_ref / n_ref
+                p_res = c_res / n_res
+                jump = p_res - p_ref
+                spread = math.sqrt(_rate_error(p_ref, n_ref) ** 2 + _rate_error(p_res, n_res) ** 2)
+                if jump < max(self.share, SIGMA * spread):
+                    continue
+                if p_ref > 0.0 and p_res / p_ref < self.ratio:
+                    continue
+                surges.append((value, jump, p_ref, p_res, c_ref, c_res))
+
+            if surges:
+                surges.sort(key=lambda item: (-item[1], str(item[0])))
+                value, jump, p_ref, p_res, c_ref, c_res = surges[0]
+                signals.append(
+                    Signal(
+                        Finding.FEATURE_SHIFT_IN_RESERVE,
+                        f"признак {name!r} сместился на границе РЕЗЕРВА: значение {value!r} "
+                        f"выросло с {p_ref:.1%} ({c_ref:,} строк) до {p_res:.1%} "
+                        f"({c_res:,} строк, +{jump:.1%}). Модель оценивается на режиме, "
+                        "редком или отсутствовавшем в обучении",
+                        blocking=True,
+                    )
+                )
+                continue
+
+            # 2. Суммарная масса новых категорий в резерве (стабильный словарь).
+            if not ref_s.dtype.is_numeric():
+                singletons = sum(1 for c in ref_counts.values() if c == 1)
+                if singletons / n_ref < 0.05:
+                    unseen_vals = [v for v in res_counts if v not in ref_counts]
+                    unseen_rows = sum(res_counts[v] for v in unseen_vals)
+                    unseen_share = unseen_rows / n_res
+                    noise = SIGMA * _rate_error(unseen_share, n_res)
+                    if unseen_share >= max(self.share, noise):
+                        signals.append(
+                            Signal(
+                                Finding.FEATURE_SHIFT_IN_RESERVE,
+                                f"признак {name!r} содержит в РЕЗЕРВЕ {unseen_share:.1%} строк "
+                                f"({unseen_rows:,} из {n_res:,}) со значениями, не встречавшимися "
+                                f"до резерва ({len(unseen_vals)} новых категорий). Модель "
+                                "оценивается вне изученного словаря",
+                                blocking=True,
+                            )
+                        )
+                        continue
+
+            # 3. Непрерывный числовой сдвиг шкалы в резерве.
+            if ref_s.dtype.is_numeric():
+                ref_cmp = (
+                    reference.with_columns(pl.col(name).fill_nan(None))
+                    if reference[name].dtype.is_float()
+                    else reference
+                )
+                res_cmp = (
+                    split.reserved.with_columns(pl.col(name).fill_nan(None))
+                    if split.reserved[name].dtype.is_float()
+                    else split.reserved
+                )
+                overlap = support_overlap([("ref", ref_cmp), ("reserve", res_cmp)], name)
+                if overlap is not None and overlap < ComparableSupport.floor:
+                    signals.append(
+                        Signal(
+                            Finding.FEATURE_SHIFT_IN_RESERVE,
+                            f"признак {name!r} в РЕЗЕРВЕ ушёл с числового диапазона обучения "
+                            f"(пересечение 5–95% диапазонов покрывает {overlap:.0%}). Модель "
+                            "экстраполирует за пределы изученной шкалы",
+                            blocking=True,
+                        )
+                    )
+
+        return signals
+
+
 DRIFT_CHECKS = [
     NonDegenerateOutcome(),
     UnobservedCostIsNamed(),
@@ -1108,4 +1287,5 @@ DRIFT_CHECKS = [
     CompetingKindsDeclared(),
     ExpectedRateHolds(),
     ObservabilityHoldsOverTime(),
+    FeatureShiftInReserve(),
 ]

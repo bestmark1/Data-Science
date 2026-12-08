@@ -956,6 +956,51 @@ ALL: tuple[Bundle, ...] = (
         set(),
         lambda: inj.declared_direction(build_world(), "lead_days", Direction.DECREASES),
     ),
+    _bundle(
+        "reserve-discrete-mode-shift",
+        "Скачок моды дискретного признака на границе резерва (DS-013)",
+        "Двадцать первый кейс: повышение тарифа `towing_fee` с $155 до $200 перенесло "
+        "половину резерва в режим с частотой 0.2% в обучении и обвалило TabPFN v3.5, "
+        "а N5 промолчала, потому что сравнивает только окна `w0..w2`.",
+        {Finding.FEATURE_SHIFT_IN_RESERVE},
+        lambda: inj.reserve_discrete_mode_shift(build_world()),
+        caught_by={"N19"},
+    ),
+    _bundle(
+        "reserve-moderate-mode-surge",
+        "Умеренный кратный скачок моды в резерве (12% → 36%)",
+        "Закрепляет заявленную чувствительность N19: прирост +24 п.п. и кратность 3× "
+        "убивают мутанты, поднимающие `N19.share` или `N19.ratio` выше объявленных.",
+        {Finding.FEATURE_SHIFT_IN_RESERVE},
+        lambda: inj.reserve_moderate_mode_surge(build_world()),
+        caught_by={"N19"},
+    ),
+    _bundle(
+        "reserve-unseen-categories",
+        "Масса новых категорий в резерве вне изученного словаря",
+        "Три новые категории по ~10% каждая (итого ~30% резерва) не достигают порога "
+        "одиночного скачка, но выводят треть резерва за пределы словаря обучения.",
+        {Finding.FEATURE_SHIFT_IN_RESERVE},
+        lambda: inj.reserve_unseen_categories(build_world()),
+        caught_by={"N19"},
+    ),
+    _bundle(
+        "reserve-numeric-support-shift",
+        "Непрерывный числовой признак уходит с диапазона обучения в резерве",
+        "В окнах `w0..w2` шкала стабильна (N5 молчит), но на границе резерва диапазон "
+        "уходит за пределы 5–95% интервала обучения без единой новой моды.",
+        {Finding.FEATURE_SHIFT_IN_RESERVE},
+        lambda: inj.reserve_numeric_support_shift(build_world()),
+        caught_by={"N19"},
+    ),
+    _bundle(
+        "clean-mild-reserve-feature-drift",
+        "Умеренное колебание долей признаков в резерве (отрицательный контроль N19)",
+        "Отрицательный контроль к N19: сдвиг доминирующей категории 42% → 68% (~1.62×) "
+        "и малый прирост 10% → 25% (+15 п.п.) не должны объявляться сменой режима.",
+        set(),
+        lambda: inj.clean_mild_reserve_feature_drift(build_world()),
+    ),
 )
 
 BY_ID: dict[str, Bundle] = {b.id: b for b in ALL}

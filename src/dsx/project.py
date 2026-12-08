@@ -423,7 +423,11 @@ class ProjectForm(BaseModel):
         return (*self._feature_questions(), *self._cause_questions(), *self._fixed_questions())
 
     def _feature_questions(self) -> tuple[str, ...]:
-        available = [c for c in self.columns if c.availability is Availability.AT_DECISION]
+        available = [
+            c
+            for c in self.columns
+            if c.role is Role.FEATURE and c.availability is Availability.AT_DECISION
+        ]
         return tuple(
             f"Верно ли, что значение {column.name!r} было в системе в момент решения? "
             f"Объявлено со ссылкой на {column.source_of_claim!r}, но сверить это ядру "
