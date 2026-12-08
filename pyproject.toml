@@ -20,6 +20,10 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
 ]
+tabpfn = [
+    "torch>=2.2",
+    "tabpfn>=2.0",
+]
 
 [build-system]
 requires = ["hatchling"]
