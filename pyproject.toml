@@ -1,24 +1,35 @@
 [project]
 name = "dsx"
-version = "1.0.1"
+version = "1.1.0"
 description = "Личный переносимый инструментарий дата-сайентиста"
 requires-python = ">=3.11"
 dependencies = [
+    "numpy>=1.26",
     "polars>=1.0",
     "pydantic>=2.7",
     "pyyaml>=6.0",
     "scikit-learn>=1.5",
-    "lightgbm>=4.3",
-    "catboost>=1.2",
-    "matplotlib>=3.8",
-    "mlflow>=2.14",
-    "structlog>=24.1",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",
+]
+models = [
+    "lightgbm>=4.3",
+    "catboost>=1.2",
+]
+examples = [
+    "lightgbm>=4.3",
+    "matplotlib>=3.8",
+]
+research = [
+    "lightgbm>=4.3",
+    "catboost>=1.2",
+    "matplotlib>=3.8",
+    "mlflow>=2.14",
+    "structlog>=24.1",
 ]
 tabpfn = [
     "torch>=2.2",

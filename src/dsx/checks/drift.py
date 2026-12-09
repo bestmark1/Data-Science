@@ -118,6 +118,8 @@ class TargetRateStationarity:
         1.37 порога 1.5 не достигала, а разница составляла сорок стандартных
         ошибок, и модель систематически занижала риск.
         """
+        if context.blind_reserve:
+            return []
         split = _require_split(context)
         if split.reserved is None:
             return []
@@ -211,6 +213,11 @@ class TargetRateStationarity:
         здесь означало бы, что направление продлевается, а это и есть
         непроверенное обещание.
         """
+        if context.blind_reserve:
+            return (
+                "Продолжается ли направление за последним окном, до итогового "
+                "измерения не раскрывается (blind_reserve=True)"
+            )
         split = _require_split(context)
         if split.reserved is None:
             return (

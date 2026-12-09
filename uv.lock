@@ -795,24 +795,36 @@ wheels = [
 
 [[package]]
 name = "dsx"
-version = "1.0.1"
+version = "1.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "catboost" },
-    { name = "lightgbm" },
-    { name = "matplotlib" },
-    { name = "mlflow" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "polars" },
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "scikit-learn" },
-    { name = "structlog" },
 ]
 
 [package.optional-dependencies]
 dev = [
     { name = "pytest" },
     { name = "ruff" },
+]
+examples = [
+    { name = "lightgbm" },
+    { name = "matplotlib" },
+]
+models = [
+    { name = "catboost" },
+    { name = "lightgbm" },
+]
+research = [
+    { name = "catboost" },
+    { name = "lightgbm" },
+    { name = "matplotlib" },
+    { name = "mlflow" },
+    { name = "structlog" },
 ]
 tabpfn = [
     { name = "tabpfn" },
@@ -821,21 +833,26 @@ tabpfn = [
 
 [package.metadata]
 requires-dist = [
-    { name = "catboost", specifier = ">=1.2" },
-    { name = "lightgbm", specifier = ">=4.3" },
-    { name = "matplotlib", specifier = ">=3.8" },
-    { name = "mlflow", specifier = ">=2.14" },
+    { name = "catboost", marker = "extra == 'models'", specifier = ">=1.2" },
+    { name = "catboost", marker = "extra == 'research'", specifier = ">=1.2" },
+    { name = "lightgbm", marker = "extra == 'examples'", specifier = ">=4.3" },
+    { name = "lightgbm", marker = "extra == 'models'", specifier = ">=4.3" },
+    { name = "lightgbm", marker = "extra == 'research'", specifier = ">=4.3" },
+    { name = "matplotlib", marker = "extra == 'examples'", specifier = ">=3.8" },
+    { name = "matplotlib", marker = "extra == 'research'", specifier = ">=3.8" },
+    { name = "mlflow", marker = "extra == 'research'", specifier = ">=2.14" },
+    { name = "numpy", specifier = ">=1.26" },
     { name = "polars", specifier = ">=1.0" },
     { name = "pydantic", specifier = ">=2.7" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
     { name = "scikit-learn", specifier = ">=1.5" },
-    { name = "structlog", specifier = ">=24.1" },
+    { name = "structlog", marker = "extra == 'research'", specifier = ">=24.1" },
     { name = "tabpfn", marker = "extra == 'tabpfn'", specifier = ">=2.0" },
     { name = "torch", marker = "extra == 'tabpfn'", specifier = ">=2.2" },
 ]
-provides-extras = ["dev", "tabpfn"]
+provides-extras = ["dev", "models", "examples", "research", "tabpfn"]
 
 [[package]]
 name = "einops"

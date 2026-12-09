@@ -635,4 +635,4 @@ def test_p2_invalid_costs_does_not_burn_reserve() -> None:
 def test_v1_package_version_matches_pyproject() -> None:
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     declared = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
-    assert dsx.__version__ == declared == "1.0.1"
+    assert dsx.__version__ == declared

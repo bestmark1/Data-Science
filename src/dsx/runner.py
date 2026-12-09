@@ -21,12 +21,15 @@ import polars as pl
 from dsx.assumptions import Basis
 from dsx.checks import ALL_CHECKS, Context, run_checks
 from dsx.checks.base import Report as CheckReport
+from dsx.checks.base import Signal
+from dsx.checks.drift import TargetRateStationarity
 from dsx.evals.world import World
+from dsx.outcome import OutcomeDefinition
 from dsx.policy import OverrideLedger
 from dsx.project import ProjectForm
 from dsx.report import Study
 from dsx.roles import Availability, Role
-from dsx.samples import SampleLedger
+from dsx.samples import Purpose, SampleLedger
 from dsx.split import (
     SplitResult,
     entity_overlap,
@@ -38,7 +41,7 @@ from dsx.split import (
     training_of,
     units_of,
 )
-from dsx.task import require_supported
+from dsx.task import TaskSpec, require_supported
 from dsx.windows import unverified
 
 RESERVE = "резерв"
@@ -66,6 +69,42 @@ class Result:
     checks: CheckReport
     samples: SampleLedger
     study: Study
+    outcome: OutcomeDefinition | None = None
+    task: TaskSpec | None = None
+    observed_until: dt.datetime | None = None
+    blind_reserve: bool = False
+
+    def check_reserve_target_rate(self) -> list[Signal]:
+        """Пост-измерительная диагностика N3 по доле класса в резерве.
+
+        При запуске `run(..., blind_reserve=True)` проверка N3 не читает и не
+        печатает метки резерва до фиксации модели. После итогового измерения
+        этот метод открывает диагностику сдвига доли в резерве и фиксирует
+        обращение аудитом в журнале.
+        """
+        if not self.samples.was_measured(RESERVE):
+            self.study.overrides.enforce(
+                "P1",
+                "доля положительного класса в резерве не раскрывается до итогового "
+                "измерения: знание доли резерва способно сместить выбор модели и калибровки",
+            )
+        if self.outcome is None or self.task is None:
+            raise ValueError("результат прогона не содержит контракта исхода и задачи")
+
+        reserved = self.samples.checkout(
+            RESERVE, Purpose.AUDIT, "пост-измерительная диагностика N3 по резерву"
+        )
+        diag_split = SplitResult(parts=self.split.parts, reserved=reserved)
+        diag_ctx = Context(
+            self.world,
+            self.outcome,
+            self.task,
+            diag_split,
+            self.observed_until,
+            blind_reserve=False,
+        )
+        report = run_checks([TargetRateStationarity()], diag_ctx, self.study.overrides)
+        return list(report.signals)
 
     def uses(self, names: Sequence[str]) -> None:
         """Объявить колонки, которые модель получила на вход, и сверить со схемой.
@@ -155,6 +194,8 @@ def run(
     frame: pl.DataFrame,
     report_dir: Path | None = None,
     overrides: OverrideLedger | None = None,
+    *,
+    blind_reserve: bool = False,
 ) -> Result:
     """Прогнать проект: сплит, проверки, учёт выборок, отчёт.
 
@@ -162,8 +203,9 @@ def run(
     остаётся блокирующим, и это верно: обход обязан быть записан с причиной и
     автором, иначе он не отличается от невнимательности.
 
-    Прежде параметра не было вовсе: `run_checks` журнал уважал, но рабочий путь
-    его не передавал, и механизм был недостижим из проекта.
+    `blind_reserve=True` запрещает проверкам (в частности N3) читать и печатать
+    долю положительного класса резерва до итогового измерения; после измерения
+    эту диагностику можно получить через `result.check_reserve_target_rate()`.
     """
     world = World(frames={"main": frame}, schema=form.schema_spec())
     definition = form.outcome.to_definition()
@@ -200,7 +242,9 @@ def run(
 
     overrides = overrides or OverrideLedger()
     checks = run_checks(
-        list(ALL_CHECKS), Context(world, definition, task, split, snapshot), overrides
+        list(ALL_CHECKS),
+        Context(world, definition, task, split, snapshot, blind_reserve=blind_reserve),
+        overrides,
     )
 
     samples = SampleLedger(overrides)
@@ -253,7 +297,17 @@ def run(
             "произвольно, и исход этого вида смещён",
         )
 
-    result = Result(world=world, split=split, checks=checks, samples=samples, study=study)
+    result = Result(
+        world=world,
+        split=split,
+        checks=checks,
+        samples=samples,
+        study=study,
+        outcome=definition,
+        task=task,
+        observed_until=snapshot,
+        blind_reserve=blind_reserve,
+    )
 
     if report_dir is not None:
         report_dir.mkdir(parents=True, exist_ok=True)

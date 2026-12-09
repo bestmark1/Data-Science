@@ -477,6 +477,8 @@ class Verdict:
     costs: Costs | None = None
     benefit: Comparison | Unmeasured | None = None
     treat_all: float = float("nan")
+    cluster: str | None = None
+    clusters: int | None = None
 
     def statement(self) -> str:
         """Вывод словами. Осторожный там, где интервал ноль не исключает."""
@@ -504,10 +506,16 @@ class Verdict:
         return f"правило «{self.rule}» превосходит модель по разрешающей способности"
 
     def report_section(self) -> str:
+        cluster_note = (
+            f" (кластерный bootstrap по {self.cluster!r}: {self.clusters:,} кластеров)"
+            if self.cluster is not None and self.clusters is not None
+            else ""
+        )
         lines = [
             "## Измерение",
             "",
-            f"Выборка: {self.sample}, строк {self.rows:,}. Базовое правило: {self.rule}.",
+            f"Выборка: {self.sample}, строк {self.rows:,}{cluster_note}. "
+            f"Базовое правило: {self.rule}.",
             "",
             f"- {self.ranking}",
             f"- {self.calibration}",
@@ -710,6 +718,57 @@ def _resolve_scores(
     return _require_series(what, scores)
 
 
+def _cluster_buckets(
+    frame: pl.DataFrame, cluster: str | None
+) -> tuple[list[np.ndarray] | None, int | None]:
+    """Разбить наблюдаемые строки на детерминированные кластеры для парного bootstrap.
+
+    Проверяет имя, тип и отсутствие пропусков ДО списания выборки. Кластеры
+    упорядочиваются по значению ключа, а порядок строк внутри кластера
+    сохраняется стабильной сортировкой — чтобы интервал воспроизводился
+    побайтово (R10) независимо от порядка строк таблицы.
+    """
+    if cluster is None:
+        return None, None
+    if type(cluster) is not str or not cluster:
+        raise ValueError("имя колонки кластера должно быть непустой строкой")
+    if cluster.startswith("__"):
+        raise ValueError(
+            f"колонка кластера {cluster!r} — служебная колонка ядра, а не идентификатор группы"
+        )
+    if cluster not in frame.columns:
+        raise ValueError(f"колонка кластера {cluster!r} отсутствует в выборке")
+
+    series = frame[cluster].filter(frame[LABEL].is_not_null())
+    dtype = series.dtype
+    if dtype.is_nested() or dtype == pl.Object:
+        raise ValueError(
+            f"тип колонки кластера {cluster!r} ({dtype}) не подходит для группировки"
+        )
+    if series.null_count():
+        raise ValueError(
+            f"в колонке кластера {cluster!r} есть пустые значения на наблюдаемых строках: "
+            "принадлежность кластеру не определена"
+        )
+    if dtype.is_float() and series.is_nan().any():
+        raise ValueError(
+            f"в колонке кластера {cluster!r} есть NaN на наблюдаемых строках: "
+            "принадлежность кластеру не определена"
+        )
+    if series.len() == 0:
+        return [], 0
+
+    values = series.to_list()
+    unique = sorted(set(values))
+    index_of = {val: idx for idx, val in enumerate(unique)}
+    codes = np.fromiter((index_of[val] for val in values), dtype=np.int64, count=len(values))
+    order = np.argsort(codes, kind="mergesort")
+    sorted_codes = codes[order]
+    splits = np.flatnonzero(np.diff(sorted_codes)) + 1
+    buckets = list(np.split(order, splits))
+    return buckets, len(buckets)
+
+
 def measure_against_baseline(
     ledger: SampleLedger,
     sample: str,
@@ -719,6 +778,7 @@ def measure_against_baseline(
     costs: Costs | None = None,
     *,
     on: str | None = None,
+    cluster: str | None = None,
 ) -> Verdict:
     """Измерить на выборке, израсходовав её тем же действием.
 
@@ -726,8 +786,8 @@ def measure_against_baseline(
     измерение не может обойти учёт. Повторный заход блокируется — посмотреть
     метрику, подкрутить порог и посмотреть снова здесь невозможно.
 
-    Входы проверяются ДО списания выборки: ошибка длины, типов, ключей или
-    необъявленных признаков не сжигает резерв.
+    Входы проверяются ДО списания выборки: ошибка длины, типов, ключей,
+    кластера или необъявленных признаков не сжигает резерв.
     """
     if type(scores) not in (pl.Series, pl.DataFrame):
         _require_series("оценки", scores)
@@ -751,22 +811,57 @@ def measure_against_baseline(
         )
 
     labels, model, baseline = _observed(frame, resolved, rule.score(frame))
+    buckets, n_clusters = _cluster_buckets(frame, cluster)
     ledger.measure(sample, decision)
 
     return Verdict(
         sample=sample,
         rows=int(labels.size),
         rule=rule,
-        ranking=_compare("разрешающая способность", discrimination, model, baseline, labels),
+        ranking=_compare(
+            "разрешающая способность",
+            discrimination,
+            model,
+            baseline,
+            labels,
+            cluster_buckets=buckets,
+        ),
         calibration=_compare(
-            "ошибка калибровки", calibration_error, model, baseline, labels, lower_is_better=True
+            "ошибка калибровки",
+            calibration_error,
+            model,
+            baseline,
+            labels,
+            lower_is_better=True,
+            cluster_buckets=buckets,
         ),
         prevalence=float(labels.mean()) if labels.size else float("nan"),
         precision=_compare(
-            "PR-AUC (average precision)", average_precision, model, baseline, labels
+            "PR-AUC (average precision)",
+            average_precision,
+            model,
+            baseline,
+            labels,
+            cluster_buckets=buckets,
         ),
-        brier=_compare("Brier", brier_score, model, baseline, labels, lower_is_better=True),
-        log_loss=_compare("log loss", log_loss, model, baseline, labels, lower_is_better=True),
+        brier=_compare(
+            "Brier",
+            brier_score,
+            model,
+            baseline,
+            labels,
+            lower_is_better=True,
+            cluster_buckets=buckets,
+        ),
+        log_loss=_compare(
+            "log loss",
+            log_loss,
+            model,
+            baseline,
+            labels,
+            lower_is_better=True,
+            cluster_buckets=buckets,
+        ),
         costs=costs,
         benefit=None
         if costs is None
@@ -776,10 +871,13 @@ def measure_against_baseline(
             model,
             baseline,
             labels,
+            cluster_buckets=buckets,
         ),
         treat_all=float("nan")
         if costs is None
         else net_benefit(np.ones(labels.size), labels, costs.threshold),
+        cluster=cluster,
+        clusters=n_clusters,
     )
 
 
@@ -792,12 +890,14 @@ def _compare(
     *,
     lower_is_better: bool = False,
     who: tuple[str, str] = ("модели", "правила"),
+    cluster_buckets: list[np.ndarray] | None = None,
 ) -> Comparison | Unmeasured:
     """Сравнение по одной величине с парным bootstrap, либо честное «не определено».
 
-    Одна пересборка для всех величин: то же зерно, те же строки на каждом шаге у
-    обеих сторон. Неопределённое объявляется с причиной: нет строк, неконечные
-    оценки, бесконечная или неопределённая величина, негодные пересборки.
+    Одна пересборка для всех величин: то же зерно, те же строки (или кластеры)
+    на каждом шаге у обеих сторон. Неопределённое объявляется с причиной: нет
+    строк, мало кластеров, неконечные оценки, бесконечная или неопределённая
+    величина, негодные пересборки.
     """
     model, _ = _require_aligned(model, labels)
     baseline, labels = _require_aligned(baseline, labels)
@@ -821,9 +921,25 @@ def _compare(
         return Unmeasured(name, "на выборке нет обоих классов")
     rng = np.random.default_rng(SEED)
     differences = np.empty(BOOTSTRAP)
-    for i in range(BOOTSTRAP):
-        pick = rng.integers(0, labels.size, labels.size)
-        differences[i] = metric(model[pick], labels[pick]) - metric(baseline[pick], labels[pick])
+    if cluster_buckets is not None:
+        n_clusters = len(cluster_buckets)
+        if n_clusters < 2:
+            return Unmeasured(
+                name,
+                f"кластеров для пересборки меньше двух ({n_clusters}): интервал построить нельзя",
+            )
+        for i in range(BOOTSTRAP):
+            chosen = rng.integers(0, n_clusters, n_clusters)
+            pick = np.concatenate([cluster_buckets[c] for c in chosen])
+            differences[i] = metric(model[pick], labels[pick]) - metric(
+                baseline[pick], labels[pick]
+            )
+    else:
+        for i in range(BOOTSTRAP):
+            pick = rng.integers(0, labels.size, labels.size)
+            differences[i] = metric(model[pick], labels[pick]) - metric(
+                baseline[pick], labels[pick]
+            )
     undefined = int(np.sum(~np.isfinite(differences)))
     if undefined:
         # Отбросить негодные пересборки молча значило бы построить интервал по
@@ -862,6 +978,8 @@ class Contrast:
     high: float
     reason: str | None = None
     """Почему сравнение не определено; `None` — определено."""
+    cluster: str | None = None
+    clusters: int | None = None
 
     @property
     def difference(self) -> float:
@@ -886,11 +1004,16 @@ class Contrast:
         )
 
     def report_section(self) -> str:
+        cluster_note = (
+            f" (кластерный bootstrap по {self.cluster!r}: {self.clusters:,} кластеров)"
+            if self.cluster is not None and self.clusters is not None
+            else ""
+        )
         return "\n".join(
             [
                 "## Сравнение постановок",
                 "",
-                f"Выборка: {self.sample}, строк {self.rows:,}.",
+                f"Выборка: {self.sample}, строк {self.rows:,}{cluster_note}.",
                 "",
                 f"- {self}",
             ]
@@ -907,6 +1030,7 @@ def measure_contrast(
     decision: str = "сравнение двух постановок",
     *,
     on: str | None = None,
+    cluster: str | None = None,
 ) -> Contrast:
     """Сравнить две постановки на одной выборке, израсходовав её один раз.
 
@@ -915,8 +1039,9 @@ def measure_contrast(
     посмотреть, подкрутить и посмотреть снова здесь так же недопустимо.
 
     Пересчёт парный: обе постановки на каждом шаге считаются по ОДНОМУ И ТОМУ
-    ЖЕ набору строк. Непарный дал бы интервал шире истинного, сложив в него
-    разброс выборки, который у обеих постановок общий и потому сокращается.
+    ЖЕ набору строк (или кластеров, если задана колонка `cluster`). Непарный
+    дал бы интервал шире истинного, сложив в него разброс выборки, который у
+    обеих постановок общий и потому сокращается.
     """
     if type(left_scores) not in (pl.Series, pl.DataFrame):
         _require_series(f"оценки {left_name!r}", left_scores)
@@ -940,6 +1065,7 @@ def measure_contrast(
             )
 
     labels, left, right = _observed(frame, resolved_left, resolved_right)
+    buckets, n_clusters = _cluster_buckets(frame, cluster)
     ledger.measure(sample, decision)
     result = _compare(
         "разрешающая способность",
@@ -948,6 +1074,7 @@ def measure_contrast(
         right,
         labels,
         who=(f"постановки «{left_name}»", f"постановки «{right_name}»"),
+        cluster_buckets=buckets,
     )
     nan = float("nan")
     if isinstance(result, Unmeasured):
@@ -961,6 +1088,8 @@ def measure_contrast(
             nan,
             nan,
             reason=result.reason,
+            cluster=cluster,
+            clusters=n_clusters,
         )
     return Contrast(
         sample=sample,
@@ -971,6 +1100,8 @@ def measure_contrast(
         right=result.baseline,
         low=result.low,
         high=result.high,
+        cluster=cluster,
+        clusters=n_clusters,
     )
 
 
